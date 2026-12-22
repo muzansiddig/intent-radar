@@ -1,0 +1,81 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: intent_postgres
+    environment:
+      POSTGRES_USER: intent_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-intent_pass_change_me}
+      POSTGRES_DB: intent_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U intent_user -d intent_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: intent_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.19.0
+    container_name: intent_mlflow
+    ports:
+      - "5000:5000"
+    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:///mlflow.db
+
+  backend:
+    build:
+      context: ./backend
+    container_name: intent_backend
+    env_file:
+      - .env.example
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      API_AUTH_KEY: ${API_AUTH_KEY:-change-me-strong-api-key}
+      RATE_LIMIT_ENABLED: "true"
+      DATABASE_URL: postgresql+psycopg://intent_user:${POSTGRES_PASSWORD:-intent_pass_change_me}@postgres:5432/intent_db
+      REDIS_URL: redis://redis:6379/0
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      REDDIT_CLIENT_ID: ${REDDIT_CLIENT_ID:-}
+      REDDIT_CLIENT_SECRET: ${REDDIT_CLIENT_SECRET:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: intent_frontend
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: http://localhost:8000
+      VITE_API_KEY: ${API_AUTH_KEY:-}
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

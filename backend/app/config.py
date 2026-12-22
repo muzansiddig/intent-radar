@@ -1,0 +1,73 @@
+import os
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_database_url() -> str:
+    # Vercel Serverless Functions have a read-only filesystem except /tmp
+    if os.environ.get("VERCEL"):
+        return "sqlite:////tmp/intent_intelligence.db"
+    return "sqlite:///./intent_intelligence.db"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "IntentRadar — Purchase Intent & Propensity Intelligence System"
+    environment: str = "development"  # development | staging | production
+    database_url: str = _default_database_url()
+    redis_url: str = "redis://localhost:6379/0"
+
+    # API Security & Rate Limiting
+    api_auth_key: str = ""  # Required when environment=production; accepted via X-API-Key or Bearer
+    rate_limit_enabled: bool = True
+    rate_limit_default_per_min: int = 120
+    rate_limit_expensive_per_min: int = 15
+
+    # Hybrid AI layer (single shared provider to respect 16GB RAM constraint)
+    llm_provider: str = "auto"  # local_nlp | openai | gemini | ollama | auto
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.0-flash"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2:3b"
+
+    # Web Crawling & Browser Automation
+    enable_crawl4ai: bool = True
+    enable_browser_use: bool = False
+    user_agent: str = "IntentRadarResearchBot/1.0 (+https://intentradar.local/bot-policy)"
+    max_external_response_bytes: int = 2_000_000
+
+    # Optional Connector Auth Credentials (never logged)
+    reddit_client_id: str = ""
+    reddit_client_secret: str = ""
+    github_token: str = ""
+
+    # CORS (explicit allow-list, no wildcard + credentials)
+    cors_origins: str = (
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "http://localhost:5175,http://127.0.0.1:5175"
+    )
+
+    # Discovery guardrails
+    default_max_pages: int = 20
+    default_max_cost_usd: float = 0.50
+    default_max_attempts: int = 3
+
+    # Active Qualification thresholds
+    high_priority_threshold: float = 80.0
+    verify_threshold: float = 60.0
+
+    # Observability
+    mlflow_tracking_uri: str = ""
+    otel_exporter_otlp_endpoint: str = ""
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
