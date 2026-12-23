@@ -201,14 +201,21 @@ export function MLLearningPanel({
               ) لتدريب نماذجك لاحقاً
             </p>
           </div>
-          <a
-            href={api.getOutcomesCsvUrl(productId)}
-            download="customer_outcomes_dataset.csv"
+          <button
+            type="button"
+            onClick={async () => {
+              setError(null)
+              try {
+                await api.downloadOutcomesCsv(productId)
+              } catch (err: any) {
+                setError(err.message || 'تعذر تصدير ملف CSV')
+              }
+            }}
             className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 px-3.5 py-2 text-xs font-semibold inline-flex items-center gap-1.5 transition"
           >
             <Download className="w-3.5 h-3.5" />
             تصدير CSV للتدريب ({outcomesDataset.length})
-          </a>
+          </button>
         </div>
 
         {outcomesDataset.length === 0 ? (

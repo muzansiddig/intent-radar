@@ -147,6 +147,32 @@ export const api = {
     ),
   getOutcomesCsvUrl: (productId?: number) =>
     `${API_BASE}/api/leads/outcomes-dataset?format=csv${productId ? `&product_id=${productId}` : ''}`,
+  downloadOutcomesCsv: async (productId?: number) => {
+    const apiKey = getStoredApiKey()
+    const url = `${API_BASE}/api/leads/outcomes-dataset?format=csv${productId ? `&product_id=${productId}` : ''}`
+    const res = await fetch(url, {
+      headers: apiKey ? { 'X-API-Key': apiKey } : {},
+    })
+    if (!res.ok) {
+      let msg = `CSV export failed (${res.status})`
+      try {
+        const err = await res.json()
+        msg = err.detail || msg
+      } catch {
+        // ignore json parse failure
+      }
+      throw new ApiError(msg, res.status)
+    }
+    const blob = await res.blob()
+    const objectUrl = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = objectUrl
+    link.download = 'customer_outcomes_dataset.csv'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(objectUrl)
+  },
   runUciSandbox: (csvText: string) =>
     request<UCISandboxResult>('/api/ml/uci-sandbox', {
       method: 'POST',

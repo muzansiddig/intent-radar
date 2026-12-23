@@ -142,7 +142,11 @@ app.include_router(analytics.router)
 
 @app.get("/health")
 def health():
-    db_backend = "postgresql" if settings.database_url.startswith("postgresql") else "sqlite"
+    db_backend = (
+        "postgresql"
+        if settings.database_url.startswith(("postgresql", "postgres://"))
+        else "sqlite"
+    )
     return {
         "status": "ok",
         "service": "intent-radar-backend",

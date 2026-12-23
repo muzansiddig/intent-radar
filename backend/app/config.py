@@ -4,6 +4,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 def _default_database_url() -> str:
+    # Support standard Vercel/Neon PostgreSQL env vars automatically if DATABASE_URL isn't set
+    for env_key in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
     # Vercel Serverless Functions have a read-only filesystem except /tmp
     if os.environ.get("VERCEL"):
         return "sqlite:////tmp/intent_intelligence.db"
