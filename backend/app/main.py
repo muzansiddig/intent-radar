@@ -142,17 +142,40 @@ app.include_router(jobs.router)
 
 @app.get("/health")
 def health():
+    from sqlalchemy import text
+
+    from app.agents.qualification_agent import get_active_llm_provider
+    from app.connectors.registry import ENABLED_SOURCE_IDS
+    from app.worker_service import get_worker_status
+
     db_backend = (
         "postgresql"
         if settings.database_url.startswith(("postgresql", "postgres://"))
         else "sqlite"
     )
+    db_connected = False
+    worker_info: dict = {"online": False, "last_seen_at": None}
+    db = SessionLocal()
+    try:
+        db.execute(text("SELECT 1"))
+        db_connected = True
+        worker_info = get_worker_status(db)
+    except Exception:
+        db_connected = False
+    finally:
+        db.close()
+
     return {
-        "status": "ok",
+        "status": "ok" if db_connected else "degraded",
         "service": "intent-radar-backend",
         "environment": settings.environment,
         "db_backend": db_backend,
+        "db_connected": db_connected,
         "auth_enabled": bool(settings.api_auth_key.strip()),
         "rate_limit_enabled": settings.rate_limit_enabled,
         "rate_limiter_backend": get_rate_limiter().backend_name,
+        "llm_provider": get_active_llm_provider(),
+        "enabled_sources": sorted(ENABLED_SOURCE_IDS),
+        "worker_online": worker_info.get("online", False),
+        "worker_last_seen_at": worker_info.get("last_seen_at"),
     }

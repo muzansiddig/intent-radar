@@ -118,12 +118,20 @@ def verify_api_key_value(provided: str | None, expected: str) -> bool:
 
 
 def enforce_startup_security_policy() -> None:
-    """Fail closed if ENVIRONMENT=production is enabled without an API_AUTH_KEY."""
+    """Fail closed if ENVIRONMENT=production is missing API_AUTH_KEY or PostgreSQL DATABASE_URL.
+    SQLite and /tmp fallback are strictly disallowed in production."""
     settings = get_settings()
-    if settings.environment.lower() == "production" and not settings.api_auth_key.strip():
-        raise RuntimeError(
-            "SECURITY POLICY VIOLATION: ENVIRONMENT=production requires a non-empty API_AUTH_KEY."
-        )
+    if settings.environment.lower() == "production":
+        if not settings.api_auth_key.strip():
+            raise RuntimeError(
+                "SECURITY POLICY VIOLATION: ENVIRONMENT=production requires a non-empty API_AUTH_KEY."
+            )
+        db_url = (settings.database_url or "").strip().lower()
+        if not db_url.startswith(("postgresql://", "postgresql+", "postgres://")):
+            raise RuntimeError(
+                "DATABASE POLICY VIOLATION: ENVIRONMENT=production requires a PostgreSQL (Neon) "
+                "DATABASE_URL. SQLite and /tmp fallback are strictly disabled in production."
+            )
 
 
 def _client_ip(request: Request) -> str:

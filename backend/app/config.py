@@ -9,9 +9,7 @@ def _default_database_url() -> str:
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
-    # Vercel Serverless Functions have a read-only filesystem except /tmp
-    if os.environ.get("VERCEL"):
-        return "sqlite:////tmp/intent_intelligence.db"
+    # Local development SQLite ONLY — production requires PostgreSQL (enforced fail-closed at startup; NO /tmp SQLite)
     return "sqlite:///./intent_intelligence.db"
 
 

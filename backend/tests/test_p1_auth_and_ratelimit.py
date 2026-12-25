@@ -50,15 +50,35 @@ def test_api_key_extraction_and_constant_time_verification():
 def test_production_mode_fails_closed_without_api_auth_key(monkeypatch):
     monkeypatch.setattr(
         "app.middleware.get_settings",
-        lambda: Settings(environment="production", api_auth_key=""),
+        lambda: Settings(
+            environment="production",
+            api_auth_key="",
+            database_url="postgresql://user:pass@ep-example.neon.tech/neondb?sslmode=require",
+        ),
     )
     with pytest.raises(RuntimeError, match="SECURITY POLICY VIOLATION"):
         enforce_startup_security_policy()
 
-    # Passes cleanly when API_AUTH_KEY is provided
+    # Must also fail closed if SQLite is configured in production!
     monkeypatch.setattr(
         "app.middleware.get_settings",
-        lambda: Settings(environment="production", api_auth_key="prod-secret-key"),
+        lambda: Settings(
+            environment="production",
+            api_auth_key="prod-secret-key",
+            database_url="sqlite:////tmp/intent_intelligence.db",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="DATABASE POLICY VIOLATION"):
+        enforce_startup_security_policy()
+
+    # Passes cleanly when BOTH API_AUTH_KEY and PostgreSQL DATABASE_URL are provided
+    monkeypatch.setattr(
+        "app.middleware.get_settings",
+        lambda: Settings(
+            environment="production",
+            api_auth_key="prod-secret-key",
+            database_url="postgresql://user:pass@ep-example.neon.tech/neondb?sslmode=require",
+        ),
     )
     enforce_startup_security_policy()
 
