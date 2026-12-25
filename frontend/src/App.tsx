@@ -1,48 +1,43 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   BarChart3,
-  Bot,
-  BrainCircuit,
-  Layers,
+  FileSpreadsheet,
   Radar,
   RefreshCw,
+  Search,
   Target,
   Users,
 } from 'lucide-react'
 import { api, ApiError, getStoredApiKey, setStoredApiKey } from './api/client'
-import { DiscoveryStudio } from './components/DiscoveryStudio'
-import { MLLearningPanel } from './components/MLLearningPanel'
-import { OverviewDashboard } from './components/OverviewDashboard'
+import { PerformancePanel } from './components/PerformancePanel'
 import { ProductProfiles } from './components/ProductProfiles'
-import { QualifiedLeadsTable } from './components/QualifiedLeadsTable'
-import { SourcesQualityPanel } from './components/SourcesQualityPanel'
+import { ResultsReviewPanel } from './components/ResultsReviewPanel'
+import { SearchWorkerPanel } from './components/SearchWorkerPanel'
+import { WeeklyReportPanel } from './components/WeeklyReportPanel'
 import type {
-  AnalyticsSummary,
-  CustomerOutcomeRow,
-  DiscoveryRun,
-  ModelRun,
   ProductProfile,
   QualifiedLead,
   SourceConnectorMeta,
   SourceQualityResponse,
 } from './types'
 
-type Tab = 'overview' | 'discovery' | 'sources' | 'leads' | 'products' | 'ml'
+// Focused 5-tab single-user journey (ML tab & UCI sandbox intentionally hidden)
+type Tab = 'products' | 'search' | 'results' | 'report' | 'performance'
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>('overview')
+  const [tab, setTab] = useState<Tab>('products')
   const [products, setProducts] = useState<ProductProfile[]>([])
   const [activeProductId, setActiveProductId] = useState<number | null>(null)
-  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null)
-  const [runs, setRuns] = useState<DiscoveryRun[]>([])
   const [leads, setLeads] = useState<QualifiedLead[]>([])
-  const [models, setModels] = useState<ModelRun[]>([])
+  const [needsReview, setNeedsReview] = useState<any[]>([])
   const [connectors, setConnectors] = useState<SourceConnectorMeta[]>([])
   const [sourceQuality, setSourceQuality] = useState<SourceQualityResponse | null>(null)
-  const [outcomesDataset, setOutcomesDataset] = useState<CustomerOutcomeRow[]>([])
-  const [capabilities, setCapabilities] = useState<any>(null)
+  const [workerStatus, setWorkerStatus] = useState<{ worker: any; daily_budget: any } | null>(null)
+  const [jobs, setJobs] = useState<any[]>([])
+  const [queries, setQueries] = useState<any[]>([])
+  const [suggestedDomains, setSuggestedDomains] = useState<any[]>([])
+  const [weeklyReport, setWeeklyReport] = useState<any | null>(null)
   const [loading, setLoading] = useState(true)
-  const [runningBenchmark, setRunningBenchmark] = useState(false)
   const [backendError, setBackendError] = useState<string | null>(null)
   const [authRequired, setAuthRequired] = useState(false)
   const [apiKeyInput, setApiKeyInput] = useState(() => getStoredApiKey())
@@ -53,16 +48,14 @@ export default function App() {
     try {
       setBackendError(null)
       setAuthRequired(false)
-      const [prods, caps, mdls, conns] = await Promise.all([
+      const [prods, conns, wStatus] = await Promise.all([
         api.listProducts(),
-        api.getCapabilities(),
-        api.listModels(),
         api.listConnectors(),
+        api.getWorkerStatus(),
       ])
       setProducts(prods)
-      setCapabilities(caps)
-      setModels(mdls)
       setConnectors(conns)
+      setWorkerStatus(wStatus)
 
       const pid =
         productIdOverride !== undefined
@@ -71,18 +64,35 @@ export default function App() {
       activeProductRef.current = pid
       setActiveProductId(pid)
 
-      const [sum, runList, leadList, srcQual, outcomes] = await Promise.all([
-        api.getAnalytics(pid ?? undefined),
-        api.listRuns(pid ?? undefined),
-        api.listLeads({ product_id: pid ?? undefined }),
-        api.getSourceQuality(pid ?? undefined),
-        api.getOutcomesDataset(pid ?? undefined),
-      ])
-      setAnalytics(sum)
-      setRuns(runList)
+      if (pid === null) {
+        setLeads([])
+        setNeedsReview([])
+        setSourceQuality(null)
+        setJobs([])
+        setQueries([])
+        setSuggestedDomains([])
+        setWeeklyReport(null)
+        setTab('products')
+        return
+      }
+
+      const [leadList, reviewList, srcQual, jobList, queryList, domList, reportData] =
+        await Promise.all([
+          api.listLeads({ product_id: pid }),
+          api.listNeedsReview(pid),
+          api.getSourceQuality(pid),
+          api.listJobs(pid),
+          api.listQueries(pid),
+          api.listSuggestedDomains(pid),
+          api.getWeeklyReport(pid, 7),
+        ])
       setLeads(leadList)
+      setNeedsReview(reviewList)
       setSourceQuality(srcQual)
-      setOutcomesDataset(outcomes)
+      setJobs(jobList)
+      setQueries(queryList)
+      setSuggestedDomains(domList)
+      setWeeklyReport(reportData)
     } catch (err: any) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthRequired(true)
@@ -106,38 +116,23 @@ export default function App() {
     refreshData(pid)
   }
 
-  const handleQuickBenchmark = async () => {
-    if (!activeProductId) return
-    setRunningBenchmark(true)
-    try {
-      await api.runDiscovery({
-        product_id: activeProductId,
-        mode: 'benchmark_100',
-        max_pages: 100,
-        max_cost_usd: 2.0,
-        auto_enrich_approved: true,
-      })
-      await refreshData(activeProductId)
-      setTab('leads')
-    } finally {
-      setRunningBenchmark(false)
-    }
-  }
-
   const activeProduct = products.find((p) => p.id === activeProductId) || null
 
   const navItems: Array<{ id: Tab; label: string; icon: React.ReactNode; badge?: number }> = [
-    { id: 'overview', label: 'لوحة القيادة', icon: <BarChart3 className="w-4 h-4" /> },
-    { id: 'discovery', label: 'وكيل البحث والاختبار', icon: <Bot className="w-4 h-4" />, badge: runs.length },
-    { id: 'sources', label: 'المصادر وجودتها', icon: <Layers className="w-4 h-4" />, badge: connectors.length },
-    { id: 'leads', label: 'العملاء المؤهلون', icon: <Users className="w-4 h-4" />, badge: leads.length },
-    { id: 'products', label: 'المنتجات والـ ICP', icon: <Target className="w-4 h-4" />, badge: products.length },
-    { id: 'ml', label: 'التعلم الآلي والنتائج', icon: <BrainCircuit className="w-4 h-4" /> },
+    { id: 'products', label: 'المنتج', icon: <Target className="w-4 h-4" />, badge: products.length },
+    { id: 'search', label: 'البحث', icon: <Search className="w-4 h-4" />, badge: jobs.length },
+    {
+      id: 'results',
+      label: 'النتائج',
+      icon: <Users className="w-4 h-4" />,
+      badge: leads.length + needsReview.length,
+    },
+    { id: 'report', label: 'التقرير', icon: <FileSpreadsheet className="w-4 h-4" /> },
+    { id: 'performance', label: 'الأداء', icon: <BarChart3 className="w-4 h-4" /> },
   ]
 
   return (
     <div className="min-h-screen text-slate-100">
-      {/* Header (Responsive across 390px mobile, 648px tablet, and 1280px desktop) */}
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#070B14]/85 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 py-2.5 sm:min-h-16 flex flex-wrap items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -149,7 +144,7 @@ export default function App() {
                 IntentRadar
               </h1>
               <p className="text-[11px] text-slate-400 hidden sm:block">
-                نظام الذكاء الاصطناعي لاكتشاف نية الشراء والتأهيل النشط
+                اكتشاف من يحتاج منتجك حالياً بدليل حقيقي (عربي وإنجليزي)
               </p>
             </div>
           </div>
@@ -180,7 +175,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Navigation Tabs */}
+        {/* 5-Tab Single-User Navigation */}
         <div className="max-w-7xl mx-auto px-3 sm:px-6 flex items-center gap-1 overflow-x-auto pb-0">
           {navItems.map((item) => (
             <button
@@ -204,7 +199,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
         {backendError && (
           <div className="mb-5 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs text-rose-200 space-y-2.5">
@@ -215,7 +209,7 @@ export default function App() {
                   type="password"
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
-                  placeholder="أدخلي مفتاح API_AUTH_KEY..."
+                  placeholder="أدخل مفتاح API_AUTH_KEY..."
                   dir="ltr"
                   className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-white w-64"
                 />
@@ -233,34 +227,10 @@ export default function App() {
           </div>
         )}
 
-        {tab === 'overview' && (
-          <OverviewDashboard
-            analytics={analytics}
-            onQuickBenchmark={handleQuickBenchmark}
-            runningBenchmark={runningBenchmark}
-          />
-        )}
-
-        {tab === 'discovery' && (
-          <DiscoveryStudio
-            product={activeProduct}
-            runs={runs}
-            connectors={connectors}
-            capabilities={capabilities}
-            onRunCompleted={() => refreshData(activeProductId)}
-          />
-        )}
-
-        {tab === 'sources' && (
-          <SourcesQualityPanel connectors={connectors} sourceQuality={sourceQuality} />
-        )}
-
-        {tab === 'leads' && (
-          <QualifiedLeadsTable
-            leads={leads}
-            productId={activeProductId ?? undefined}
-            onUpdated={() => refreshData(activeProductId)}
-          />
+        {loading && products.length === 0 && !backendError && (
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/50 p-10 text-center text-xs text-slate-400">
+            جاري تحميل البيانات...
+          </div>
         )}
 
         {tab === 'products' && (
@@ -268,17 +238,41 @@ export default function App() {
             products={products}
             activeProductId={activeProductId}
             onSelect={handleProductSwitch}
-            onCreated={(p) => handleProductSwitch(p.id)}
+            onCreated={(p) => {
+              handleProductSwitch(p.id)
+              setTab('search')
+            }}
           />
         )}
 
-        {tab === 'ml' && (
-          <MLLearningPanel
-            productId={activeProductId ?? undefined}
-            models={models}
-            analytics={analytics}
-            outcomesDataset={outcomesDataset}
-            onTrained={() => refreshData(activeProductId)}
+        {tab === 'search' && (
+          <SearchWorkerPanel
+            product={activeProduct}
+            connectors={connectors}
+            workerStatus={workerStatus}
+            jobs={jobs}
+            suggestedDomains={suggestedDomains}
+            onRefresh={() => refreshData(activeProductId)}
+          />
+        )}
+
+        {tab === 'results' && (
+          <ResultsReviewPanel
+            leads={leads}
+            needsReview={needsReview}
+            onUpdated={() => refreshData(activeProductId)}
+          />
+        )}
+
+        {tab === 'report' && (
+          <WeeklyReportPanel productId={activeProductId ?? undefined} report={weeklyReport} />
+        )}
+
+        {tab === 'performance' && (
+          <PerformancePanel
+            connectors={connectors}
+            sourceQuality={sourceQuality}
+            queries={queries}
           />
         )}
       </main>

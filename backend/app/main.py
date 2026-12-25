@@ -98,7 +98,6 @@ def _seed_default_product() -> None:
 async def lifespan(_app: FastAPI):
     enforce_startup_security_policy()
     init_db()
-    _seed_default_product()
     yield
 
 

@@ -48,12 +48,31 @@ def test_full_intent_intelligence_pipeline(tmp_path: Path, monkeypatch):
 
     try:
         with TestClient(app_main.app) as client:
-            # 1. Verify default product profile was seeded
-            products_resp = client.get("/api/products")
-            assert products_resp.status_code == 200
-            products = products_resp.json()
-            assert len(products) >= 1
-            product_id = products[0]["id"]
+            # 1. Fresh DB has NO default seeded CRM product; user creates their own product
+            empty_products = client.get("/api/products")
+            assert empty_products.status_code == 200
+            assert empty_products.json() == []
+
+            create_resp = client.post(
+                "/api/products",
+                json={
+                    "name": "PulseCRM Pro — B2B Revenue & Pipeline Platform",
+                    "category": "B2B CRM",
+                    "description": "Modern B2B CRM and revenue pipeline platform for 15-200 person sales teams.",
+                    "problem_solved": "Replaces slow legacy CRMs and broken spreadsheets, stopping lead leakage.",
+                    "target_industries": ["SaaS", "Logistics", "FinTech", "Biotech", "Consulting", "Energy", "Agency", "Industrial", "Healthcare", "لوجستية", "تقنية", "صناعات"],
+                    "target_company_sizes": ["15-50", "50-200", "20", "25", "30", "40", "50", "80", "120"],
+                    "target_roles": ["VP of Sales", "Head of RevOps", "COO", "CTO", "Founder", "Sales Director", "Operations Manager", "Sales Ops", "مدير المبيعات", "مؤسس"],
+                    "competitors": ["Salesforce", "HubSpot", "Zoho", "Pipedrive", "Dynamics 365", "Monday CRM", "Close"],
+                    "intent_keywords": ["CRM", "B2B CRM", "sales pipeline", "lead scoring", "CRM alternative", "إدارة عملاء", "إدارة المبيعات", "برنامج إدارة الشركات", "نظام CRM"],
+                    "negative_keywords": ["university assignment", "job seeker", "my resume", "sponsored post"],
+                    "high_priority_threshold": 70.0,
+                    "verify_threshold": 55.0,
+                    "recency_window_days": 45,
+                },
+            )
+            assert create_resp.status_code == 201, create_resp.text
+            product_id = create_resp.json()["id"]
 
             # 2. Run benchmark_100 WITHOUT passing max_pages — MUST evaluate all 100 by default
             run_resp = client.post(

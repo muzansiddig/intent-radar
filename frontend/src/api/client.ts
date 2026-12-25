@@ -17,9 +17,9 @@ const API_KEY_STORAGE = 'intentradar_api_key'
 
 export function getStoredApiKey(): string {
   try {
-    return localStorage.getItem(API_KEY_STORAGE) || import.meta.env.VITE_API_KEY || ''
+    return localStorage.getItem(API_KEY_STORAGE) || ''
   } catch {
-    return import.meta.env.VITE_API_KEY || ''
+    return ''
   }
 }
 
@@ -178,4 +178,41 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ csv_text: csvText }),
     }),
+
+  // Phase 3-5 Single-User MVP endpoints (Jobs, Worker, Queries, Needs Review, Weekly Report, Domains)
+  createJob: (payload: { product_id?: number; job_type?: string; payload?: Record<string, unknown> }) =>
+    request<any>('/api/jobs', { method: 'POST', body: JSON.stringify(payload) }),
+  listJobs: (productId?: number) =>
+    request<any[]>(`/api/jobs${productId ? `?product_id=${productId}` : ''}`),
+  cancelJob: (jobId: number) => request<any>(`/api/jobs/${jobId}/cancel`, { method: 'POST' }),
+  getWorkerStatus: () => request<{ worker: any; daily_budget: any }>('/api/worker/status'),
+  updateWorkerSchedule: (payload: { schedule_enabled: boolean; schedule_interval_hours: number }) =>
+    request<any>('/api/worker/schedule', { method: 'POST', body: JSON.stringify(payload) }),
+  listQueries: (productId: number) => request<any[]>(`/api/queries?product_id=${productId}`),
+  listNeedsReview: (productId?: number) =>
+    request<any[]>(`/api/needs-review${productId ? `?product_id=${productId}` : ''}`),
+  listSuggestedDomains: (productId?: number) =>
+    request<any[]>(`/api/domains/suggested${productId ? `?product_id=${productId}` : ''}`),
+  decideSuggestedDomain: (domainId: number, status: 'approved' | 'rejected') =>
+    request<any>(`/api/domains/suggested/${domainId}/decision`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    }),
+  getWeeklyReport: (productId?: number, days = 7) =>
+    request<any>(`/api/reports/weekly?format=json&days=${days}${productId ? `&product_id=${productId}` : ''}`),
+  downloadWeeklyReportCsv: async (productId?: number, days = 7) => {
+    const apiKey = getStoredApiKey()
+    const url = `${API_BASE}/api/reports/weekly?format=csv&days=${days}${productId ? `&product_id=${productId}` : ''}`
+    const res = await fetch(url, { headers: apiKey ? { 'X-API-Key': apiKey } : {} })
+    if (!res.ok) throw new ApiError(`CSV export failed (${res.status})`, res.status)
+    const blob = await res.blob()
+    const objectUrl = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = objectUrl
+    link.download = 'intentradar_weekly_report.csv'
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(objectUrl)
+  },
 }
