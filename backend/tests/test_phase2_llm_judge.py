@@ -62,12 +62,13 @@ def _make_signal(text: str, title: str = "", idx: int = 1) -> RawSignal:
 def test_phase2_six_acceptance_cases_with_mock_llm():
     product = _make_product()
 
-    # 4 MUST BE REJECTED
+    # 5 MUST BE REJECTED (including vendor launch promotion)
     rejected_cases = [
         "We are NOT looking for an alternative to HubSpot. We love it.",
         "نحن لا نبحث عن بديل لـ Zoho، نحن راضون عنه.",
         "A year ago we looked for a HubSpot alternative, but we already bought Pipedrive.",
         "Can anyone recommend a pizza place close to our office?",
+        "We just launched our new CRM, try it today!",
     ]
     for i, text in enumerate(rejected_cases, start=1):
         res = qualify_raw_signal(_make_signal(text, idx=i), product)
@@ -75,7 +76,7 @@ def test_phase2_six_acceptance_cases_with_mock_llm():
             f"Expected REJECTED for {text!r}, got {res['verification_status']} ({res['rejection_reason']})"
         )
 
-    # 2 MUST BE ACCEPTED (verified with verbatim quote)
+    # 2 MUST BE ACCEPTED (verified with verbatim quote + reason + intent/fit scores)
     accepted_cases = [
         "عايزين بديل لزوهو عشان غالي علينا",
         "We need a HubSpot alternative for 30 users this quarter.",
@@ -86,10 +87,12 @@ def test_phase2_six_acceptance_cases_with_mock_llm():
             f"Expected VERIFIED for {text!r}, got {res['verification_status']} ({res['rejection_reason']})"
         )
         assert res["evidence_verified"] is True
-        assert res["extracted_signals"]["llm_verdict"]["poster_role"] == "asker"
-        assert res["extracted_signals"]["llm_verdict"]["need_is_current"] is True
-        assert res["extracted_signals"]["llm_verdict"]["is_negated"] is False
-        assert res["extracted_signals"]["llm_verdict"]["is_relevant_to_product"] is True
+        verdict = res["extracted_signals"]["llm_verdict"]
+        assert verdict["poster_role"] == "asker"
+        assert verdict["need_is_current"] is True
+        assert verdict["is_negated"] is False
+        assert verdict["is_relevant_to_product"] is True
+        assert verdict["reason"] != ""
 
 
 # =============================================================================
@@ -158,11 +161,12 @@ def test_phase2_llm_unavailable_error_or_invalid_json_routes_to_needs_review(mon
 # 3. POSTER ROLE & STRICT VERIFIED GATE (SUBREACH-INSPIRED)
 # =============================================================================
 @pytest.mark.no_mock_llm
-def test_phase2_non_asker_roles_rejected_even_when_on_topic():
+def test_phase2_non_asker_roles_rejected_and_unclear_routes_to_needs_review():
     product = _make_product()
     raw = _make_signal("Here are 5 tips for choosing a HubSpot alternative for 30 users.", idx=60)
 
-    for role in ("advice", "vendor", "unclear"):
+    # advice & vendor -> rejected
+    for role in ("advice", "vendor"):
         res = qualify_raw_signal(
             raw,
             product,
@@ -172,12 +176,35 @@ def test_phase2_non_asker_roles_rejected_even_when_on_topic():
                 "need_is_current": True,
                 "is_negated": False,
                 "is_relevant_to_product": True,
+                "intent_score": 10,
+                "fit_score": 20,
                 "intent_type": "switching_intent",
+                "reason": f"Author is {r}",
                 "evidence_quote": "choosing a HubSpot alternative for 30 users",
             },
         )
         assert res["verification_status"] == "rejected"
         assert res["extracted_signals"]["llm_verdict"]["poster_role"] == role
+
+    # unclear -> needs_review (per Section 7.4)
+    res_unclear = qualify_raw_signal(
+        raw,
+        product,
+        llm_judge_fn=lambda _t, _b, _p: {
+            "poster_role": "unclear",
+            "is_prospect": False,
+            "need_is_current": True,
+            "is_negated": False,
+            "is_relevant_to_product": True,
+            "intent_score": 45,
+            "fit_score": 40,
+            "intent_type": "commercial_interest",
+            "reason": "Role is ambiguous",
+            "evidence_quote": "choosing a HubSpot alternative for 30 users",
+        },
+    )
+    assert res_unclear["verification_status"] == "needs_review"
+    assert res_unclear["extracted_signals"]["llm_verdict"]["poster_role"] == "unclear"
 
 
 # =============================================================================

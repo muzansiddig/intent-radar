@@ -102,6 +102,8 @@ def deterministic_mock_llm_judge(
 
     primary_intent = detected_intents[0] if detected_intents else "none"
     quote = qa._pick_evidence_quote(full_text, matched_spans) if (is_prospect and is_relevant) else ""
+    est_intent = 85 if (is_prospect and primary_intent in ("switching_intent", "explicit_need")) else (75 if is_prospect else 10)
+    est_fit = min(100, (30 if comp_hits else 0) + (25 if kw_hits else 0) + (15 if ind_hits else 0))
 
     return {
         "_method": "mock_llm",
@@ -110,7 +112,10 @@ def deterministic_mock_llm_judge(
         "need_is_current": need_is_current,
         "is_negated": is_negated,
         "is_relevant_to_product": is_relevant,
+        "intent_score": est_intent,
+        "fit_score": est_fit,
         "intent_type": primary_intent if is_prospect else "none",
+        "reason": f"Mock LLM verdict: {primary_intent}" if is_prospect else f"Non-buyer ({poster_role})",
         "signal_summary": f"Mock LLM verdict: {primary_intent}" if is_prospect else "Non-buyer",
         "evidence_quote": quote,
         "entity_name": None,

@@ -47,6 +47,11 @@ ACCEPTANCE_CASES: list[tuple[str, str, str]] = [
         "rejected",
     ),
     (
+        "reject_vendor_launch",
+        "We just launched our new CRM, try it today!",
+        "rejected",
+    ),
+    (
         "accept_ar_dialect_zoho",
         "عايزين بديل لزوهو عشان غالي علينا",
         "verified",

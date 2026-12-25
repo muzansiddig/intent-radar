@@ -317,11 +317,20 @@ def score_buyer(
         purchase_probability = _heuristic_propensity_estimate(intent_score, fit_score, features)
 
     # Dual-Gate Active Qualification & Enrichment Approval (Qualify First, Enrich Later):
-    # Requires Intent AND Fit independently — neither high Intent alone nor high Fit alone
-    # can approve enrichment or enter high_priority!
-    high_intent_thresh = _safe_float(getattr(product, "high_priority_threshold", 80.0), 80.0)
-    verify_intent_thresh = _safe_float(getattr(product, "verify_threshold", 60.0), 60.0)
-    high_fit_thresh = max(55.0, min(verify_intent_thresh, 65.0))
+    # Requires verified evidence AND Intent >= high_intent_threshold (default 70)
+    # AND Fit >= high_fit_threshold (default 60) independently!
+    from app.config import get_settings
+
+    cfg = get_settings()
+    high_intent_thresh = _safe_float(
+        getattr(product, "high_priority_threshold", None), cfg.high_priority_threshold
+    )
+    high_fit_thresh = _safe_float(
+        getattr(product, "high_fit_threshold", None), cfg.high_fit_threshold
+    )
+    verify_intent_thresh = _safe_float(
+        getattr(product, "verify_threshold", None), cfg.verify_threshold
+    )
     verify_fit_thresh = 25.0
     has_verified_evidence = features.get("verified_quote_count", 0.0) > 0.0
 
