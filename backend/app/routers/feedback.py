@@ -7,10 +7,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import ModelRun, QualifiedLead, SalesFeedback
+from app.models import LeadSignalLink, ModelRun, QualifiedLead, RawSignal, SalesFeedback, SignalAssessment
 from app.schemas import ModelRunOut, SalesFeedbackCreate, SalesFeedbackOut
+from app.search.query_learner import record_user_feedback_on_query
 from app.scoring.ml_propensity import (
     LightweightLogisticPropensity,
+    NEGATIVE_OUTCOMES,
+    POSITIVE_OUTCOMES,
     _compute_roc_auc,
     compute_calibration_bins,
     compute_precision_at_k,
@@ -137,6 +140,21 @@ def record_sales_feedback(
     lead.latest_outcome = payload.outcome
     db.commit()
     db.refresh(event)
+
+    # Thompson Sampling learning: update Beta(1 + correct, 1 + wrong) STRICTLY from human user feedback
+    is_pos = payload.outcome in POSITIVE_OUTCOMES
+    is_neg = payload.outcome in NEGATIVE_OUTCOMES
+    if is_pos or is_neg:
+        linked_qids = db.execute(
+            select(RawSignal.query_id)
+            .join(SignalAssessment, SignalAssessment.raw_signal_id == RawSignal.id)
+            .join(LeadSignalLink, LeadSignalLink.assessment_id == SignalAssessment.id)
+            .where(LeadSignalLink.lead_id == lead.id, RawSignal.query_id.is_not(None))
+        ).scalars().all()
+        for qid in set(linked_qids):
+            if qid is not None:
+                record_user_feedback_on_query(db, int(qid), is_correct=is_pos)
+
     return event
 
 

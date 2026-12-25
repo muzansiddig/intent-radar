@@ -1,0 +1,14 @@
+# SearXNG local configuration for IntentRadar Worker (unmodified container image).
+# Bound strictly to 127.0.0.1:8888 / internal Docker network — NEVER exposed to the public internet.
+use_default_settings: true
+
+server:
+  secret_key: "change-me-local-searxng-secret-key"
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json

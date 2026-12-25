@@ -1,18 +1,23 @@
-"""Pluggable Crawler & Source Access Layer.
+"""Pluggable Crawler & Full-Page Extraction Layer.
 
-Strict separation: Crawlers ONLY fetch content from allowed APIs / public pages
-and respect robots.txt & rate limits. They NEVER make qualification decisions.
-Supports:
-- Crawl4AI (primary web-to-Markdown crawler when installed)
-- Browser Use (optional on-demand interactive browser fallback when enabled & installed)
-- Open APIs (Hacker News Algolia API, Reddit public JSON search)
-- Safe HTTPX + BeautifulSoup fallback with robots.txt check
+Strict rules:
+- Domain blocklist (linkedin.com, reddit.com, facebook.com, etc.): NEVER fetched even if returned in search results.
+- Respects robots.txt with per-domain rate delay, timeout, and response size cap.
+- Enforces SSRF validation on EVERY URL and EVERY redirect (including Crawl4AI browser navigation).
+- Extraction order: Trafilatura FIRST -> Crawl4AI ONLY when normal extraction fails due to JavaScript.
+- NEVER logs in, NEVER bypasses CAPTCHA or HTTP 403/429 blocks.
+
+Design inspiration:
+- Robots & deduplication hygiene inspired by AbdulrahmanAmer/leadforge (@4506fbd, MIT License).
+  See THIRD_PARTY_NOTICES.md for full attribution and license notice.
 """
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
+import re
+import time
 from datetime import datetime, timezone
 from urllib.parse import quote_plus, urlparse
 from urllib.robotparser import RobotFileParser
@@ -33,28 +38,143 @@ settings = get_settings()
 
 HAS_CRAWL4AI = importlib.util.find_spec("crawl4ai") is not None
 HAS_BROWSER_USE = importlib.util.find_spec("browser_use") is not None
+HAS_TRAFILATURA = importlib.util.find_spec("trafilatura") is not None
+
+# Domains strictly forbidden from crawling/fetching even if returned by a web search engine
+BLOCKED_SCRAPE_DOMAINS: frozenset[str] = frozenset(
+    {
+        "linkedin.com",
+        "reddit.com",
+        "facebook.com",
+        "fb.com",
+        "instagram.com",
+        "tiktok.com",
+    }
+)
+
+_JS_SHELL_PATTERNS = re.compile(
+    r"(?:enable\s+javascript|javascript\s+is\s+required|you\s+need\s+to\s+enable\s+javascript|"
+    r"id=[\"'](?:root|app|__next)[\"'][^>]*>\s*</div|window\.__INITIAL_STATE__|__NEXT_DATA__)",
+    flags=re.I,
+)
+_CAPTCHA_OR_BLOCK_RE = re.compile(
+    r"(?:captcha|cf-turnstile|verify\s+you\s+are\s+human|just\s+a\s+moment\.\.\.|access\s+denied)",
+    flags=re.I,
+)
+
+
+def is_domain_blocked(url: str) -> bool:
+    """Return True if URL belongs to a forbidden scrape domain (e.g. linkedin.com, reddit.com, facebook.com)."""
+    try:
+        host = (urlparse(url).hostname or "").lower().strip().rstrip(".")
+    except Exception:
+        return True
+    if not host:
+        return True
+    if host.startswith("www."):
+        host = host[4:]
+    return host in BLOCKED_SCRAPE_DOMAINS or any(
+        host.endswith("." + blocked) for blocked in BLOCKED_SCRAPE_DOMAINS
+    )
+
+
+class PerDomainRateLimiter:
+    """Async per-domain polite crawl delay tracker."""
+
+    def __init__(self, delay_seconds: float | None = None):
+        self._delay = delay_seconds
+        self._last_hit: dict[str, float] = {}
+
+    async def wait(self, url: str) -> None:
+        delay = (
+            float(self._delay)
+            if self._delay is not None
+            else float(getattr(get_settings(), "per_domain_delay_seconds", 1.0))
+        )
+        if delay <= 0:
+            return
+        host = (urlparse(url).hostname or "").lower()
+        if not host:
+            return
+        now = time.monotonic()
+        last = self._last_hit.get(host)
+        if last is not None:
+            wait_s = delay - (now - last)
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+        self._last_hit[host] = time.monotonic()
+
+
+_DOMAIN_RATE_LIMITER = PerDomainRateLimiter()
 
 
 def get_crawler_capabilities() -> dict[str, bool]:
+    s = get_settings()
     return {
+        "trafilatura_installed": HAS_TRAFILATURA,
         "crawl4ai_installed": HAS_CRAWL4AI,
-        "crawl4ai_enabled": settings.enable_crawl4ai and HAS_CRAWL4AI,
+        "crawl4ai_enabled": s.enable_crawl4ai and HAS_CRAWL4AI,
         "browser_use_installed": HAS_BROWSER_USE,
-        "browser_use_enabled": settings.enable_browser_use and HAS_BROWSER_USE,
+        "browser_use_enabled": s.enable_browser_use and HAS_BROWSER_USE,
         "open_apis_ready": True,
         "safe_http_ready": True,
     }
 
 
+def _looks_js_rendered(html: str, extracted_text: str) -> bool:
+    """Return True only when normal Trafilatura extraction yielded too little text AND
+    the HTML exhibits a client-side JavaScript app shell (and NOT a CAPTCHA/access block)."""
+    if not html or _CAPTCHA_OR_BLOCK_RE.search(html):
+        return False
+    if len((extracted_text or "").strip()) >= 120:
+        return False
+    return bool(_JS_SHELL_PATTERNS.search(html))
+
+
+def extract_clean_text_with_trafilatura(html: str) -> tuple[str, str]:
+    """Extract main clean text & title using Trafilatura (with BeautifulSoup fallback)."""
+    title = ""
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.title and soup.title.string:
+        title = soup.title.string.strip()[:450]
+
+    extracted = ""
+    if HAS_TRAFILATURA:
+        try:
+            import trafilatura  # type: ignore
+
+            extracted = (
+                trafilatura.extract(
+                    html,
+                    include_comments=True,
+                    include_tables=True,
+                    favor_precision=True,
+                )
+                or ""
+            ).strip()
+        except Exception:
+            extracted = ""
+
+    if not extracted:
+        for tag in soup(["script", "style", "noscript", "svg", "footer", "nav"]):
+            tag.decompose()
+        extracted = " ".join(soup.get_text(separator=" ").split())
+
+    return title, extracted
+
+
 async def _is_allowed_by_robots(url: str) -> bool:
-    """Validate SSRF safety first, then respect robots.txt before crawling any webpage."""
+    """Validate domain blocklist & SSRF safety first, then respect robots.txt."""
+    if is_domain_blocked(url):
+        return False
+    s = get_settings()
     try:
         cleaned, _ = validate_public_http_url(url, resolve_dns=True)
         parsed = urlparse(cleaned)
         robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
         status, _, _, body = await safe_async_http_get(
             robots_url,
-            headers={"User-Agent": settings.user_agent},
+            headers={"User-Agent": s.user_agent},
             timeout=5.0,
             max_bytes=256_000,
         )
@@ -62,7 +182,7 @@ async def _is_allowed_by_robots(url: str) -> bool:
             return True
         rp = RobotFileParser()
         rp.parse(body.decode("utf-8", errors="ignore").splitlines())
-        return rp.can_fetch(settings.user_agent, cleaned)
+        return rp.can_fetch(s.user_agent, cleaned)
     except (UnsafeURLError, ResponseTooLargeError):
         return False
     except Exception:
@@ -70,32 +190,46 @@ async def _is_allowed_by_robots(url: str) -> bool:
 
 
 async def fetch_url_with_crawl4ai(url: str) -> CandidateDocument | None:
-    """Use Crawl4AI locally when available after strict SSRF validation."""
-    if not (HAS_CRAWL4AI and settings.enable_crawl4ai):
+    """JS-fallback crawler via Crawl4AI ONLY when normal Trafilatura extraction fails due to JS.
+    Applies strict domain-blocklist + robots.txt + SSRF validation BEFORE and AFTER navigation."""
+    s = get_settings()
+    if not (HAS_CRAWL4AI and s.enable_crawl4ai):
+        return None
+    if is_domain_blocked(url):
         return None
     try:
         cleaned, _ = validate_public_http_url(url, resolve_dns=True)
         if not await _is_allowed_by_robots(cleaned):
             return None
+        await _DOMAIN_RATE_LIMITER.wait(cleaned)
+
         from crawl4ai import AsyncWebCrawler  # type: ignore
 
         async with AsyncWebCrawler(verbose=False) as crawler:
             result = await crawler.arun(url=cleaned)
             if not getattr(result, "success", False):
                 return None
+            # Re-validate final redirected URL against SSRF & domain blocklist!
+            final_url = str(getattr(result, "url", None) or cleaned)
+            if is_domain_blocked(final_url):
+                return None
+            validate_public_http_url(final_url, resolve_dns=True)
+
             markdown_text = getattr(result, "markdown", "") or ""
             if hasattr(markdown_text, "raw_markdown"):
                 markdown_text = markdown_text.raw_markdown or ""
-            text = str(markdown_text).strip()
-            if len(text) < 40:
+            clean_text = str(markdown_text).strip()
+            if len(clean_text) < 40 or _CAPTCHA_OR_BLOCK_RE.search(clean_text):
                 return None
             metadata = getattr(result, "metadata", None) or {}
             title = metadata.get("title", "") if isinstance(metadata, dict) else ""
+            raw_html = str(getattr(result, "html", "") or clean_text)[:12000]
             return CandidateDocument(
                 source_type="web_crawl",
-                source_url=cleaned,
+                source_url=final_url,
                 source_title=title[:450],
-                raw_text=text[:8000],
+                raw_text=raw_html,
+                clean_text=clean_text[:8000],
                 published_at=None,
                 crawler_engine="crawl4ai",
                 engagement_count=0,
@@ -107,8 +241,8 @@ async def fetch_url_with_crawl4ai(url: str) -> CandidateDocument | None:
 
 
 async def fetch_url_with_browser_use(url: str, task_hint: str) -> CandidateDocument | None:
-    """Optional on-demand Browser Use fallback for interactive pages."""
-    if not (HAS_BROWSER_USE and settings.enable_browser_use):
+    """Disabled for login/CAPTCHA safety; kept for backwards compatibility."""
+    if is_domain_blocked(url):
         return None
     try:
         validate_public_http_url(url, resolve_dns=True)
@@ -117,53 +251,73 @@ async def fetch_url_with_browser_use(url: str, task_hint: str) -> CandidateDocum
     return None
 
 
-async def fetch_url_safe_http(url: str) -> CandidateDocument | None:
-    """SSRF-protected, robots-respecting, size-bounded HTTP + BeautifulSoup extractor."""
-    headers = {"User-Agent": settings.user_agent, "Accept": "text/html,application/xhtml+xml"}
+async def fetch_url_safe_http(url: str) -> tuple[CandidateDocument | None, bool]:
+    """SSRF-protected, domain-blocklist-checked, robots-respecting, size-bounded HTTP fetch
+    using Trafilatura for clean text extraction.
+
+    Returns `(doc_or_none, needs_js_fallback)`.
+    """
+    if is_domain_blocked(url):
+        return None, False
+    s = get_settings()
+    headers = {"User-Agent": s.user_agent, "Accept": "text/html,application/xhtml+xml"}
     try:
         cleaned, _ = validate_public_http_url(url, resolve_dns=True)
         if not await _is_allowed_by_robots(cleaned):
-            return None
+            return None, False
+        await _DOMAIN_RATE_LIMITER.wait(cleaned)
+
         status, final_url, _, body = await safe_async_http_get(
             cleaned,
             headers=headers,
             timeout=10.0,
-            max_bytes=settings.max_external_response_bytes,
+            max_bytes=s.max_external_response_bytes,
         )
+        # Re-check final redirected URL against domain blocklist (safe_async_http_get already checked SSRF!)
+        if is_domain_blocked(final_url):
+            return None, False
+        # Never try to bypass 401/403/429 blocks or CAPTCHAs
         if status >= 400:
-            return None
-        soup = BeautifulSoup(body.decode("utf-8", errors="ignore"), "html.parser")
-        for tag in soup(["script", "style", "noscript", "svg", "footer", "nav"]):
-            tag.decompose()
-        title = soup.title.string.strip() if soup.title and soup.title.string else ""
-        text = " ".join(soup.get_text(separator=" ").split())
-        if len(text) < 40:
-            return None
-        return CandidateDocument(
-            source_type="web_crawl",
-            source_url=final_url,
-            source_title=title[:450],
-            raw_text=text[:8000],
-            published_at=None,
-            crawler_engine="httpx",
-            engagement_count=0,
+            return None, False
+
+        html = body.decode("utf-8", errors="ignore")
+        if _CAPTCHA_OR_BLOCK_RE.search(html):
+            return None, False
+
+        title, clean_text = extract_clean_text_with_trafilatura(html)
+        if _looks_js_rendered(html, clean_text):
+            return None, True
+        if len(clean_text) < 40:
+            return None, False
+
+        return (
+            CandidateDocument(
+                source_type="web_crawl",
+                source_url=final_url,
+                source_title=title[:450],
+                raw_text=html[:12000],
+                clean_text=clean_text[:8000],
+                published_at=None,
+                crawler_engine="trafilatura" if HAS_TRAFILATURA else "httpx",
+                engagement_count=0,
+            ),
+            False,
         )
     except (UnsafeURLError, ResponseTooLargeError):
-        return None
+        return None, False
     except Exception:
+        return None, False
+
+
+async def crawl_single_url(url: str, use_browser_fallback: bool = True) -> CandidateDocument | None:
+    """Fetch full page: Trafilatura FIRST -> Crawl4AI ONLY if extraction failed due to JavaScript."""
+    if is_domain_blocked(url):
         return None
-
-
-async def crawl_single_url(url: str, use_browser_fallback: bool = False) -> CandidateDocument | None:
-    """Try Crawl4AI -> Safe HTTP -> Optional Browser Use fallback."""
-    doc = await fetch_url_with_crawl4ai(url)
+    doc, needs_js = await fetch_url_safe_http(url)
     if doc:
         return doc
-    doc = await fetch_url_safe_http(url)
-    if doc:
-        return doc
-    if use_browser_fallback:
-        return await fetch_url_with_browser_use(url, f"Extract buyer intent discussion from {url}")
+    if needs_js and use_browser_fallback:
+        return await fetch_url_with_crawl4ai(url)
     return None
 
 

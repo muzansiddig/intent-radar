@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
+import csv
+import io
+from datetime import timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import BackgroundJob, ProductProfile, SuggestedDomain, WorkerHeartbeat
+from app.models import (
+    BackgroundJob,
+    CostLedger,
+    ProductProfile,
+    QualifiedLead,
+    RawSignal,
+    SearchQuery,
+    SignalAssessment,
+    SuggestedDomain,
+    WorkerHeartbeat,
+)
+from app.search.query_learner import sync_product_queries
+from app.security import neutralize_csv_cell
 from app.worker_service import (
     delete_author_data,
     enqueue_job,
@@ -155,6 +171,144 @@ def decide_suggested_domain(domain_id: int, req: DomainDecisionRequest, db: Sess
     db.commit()
     db.refresh(row)
     return {"id": row.id, "domain": row.domain, "status": row.status}
+
+
+@router.get("/queries")
+def list_product_queries(product_id: int, db: Session = Depends(get_db)):
+    prod = db.get(ProductProfile, product_id)
+    if not prod:
+        raise HTTPException(status_code=404, detail="ProductProfile not found")
+    rows = sync_product_queries(db, prod)
+    return [
+        {
+            "id": q.id,
+            "product_id": q.product_id,
+            "query_text": q.query_text,
+            "query_type": q.query_type,
+            "language": q.language,
+            "alpha_correct": q.alpha_correct,
+            "beta_wrong": q.beta_wrong,
+            "pages_fetched": q.pages_fetched,
+            "accepted_leads": q.accepted_leads,
+            "pages_since_last_accept": q.pages_since_last_accept,
+            "is_paused": q.is_paused,
+            "pause_reason": q.pause_reason,
+            "checkpoint_cursor": q.checkpoint_cursor,
+            "last_run_at": q.last_run_at.isoformat() if q.last_run_at else None,
+        }
+        for q in rows
+    ]
+
+
+@router.get("/needs-review")
+def list_needs_review_signals(product_id: int | None = None, db: Session = Depends(get_db)):
+    q = (
+        select(RawSignal, SignalAssessment)
+        .join(SignalAssessment, SignalAssessment.raw_signal_id == RawSignal.id)
+        .where(SignalAssessment.verification_status.in_(("needs_review", "revisit")))
+        .order_by(SignalAssessment.created_at.desc())
+        .limit(100)
+    )
+    if product_id is not None:
+        q = q.where(RawSignal.product_id == product_id)
+    rows = db.execute(q).all()
+    return [
+        {
+            "assessment_id": a.id,
+            "raw_signal_id": r.id,
+            "source_type": r.source_type,
+            "source_url": r.source_url,
+            "source_title": r.source_title,
+            "author": r.author_hint,
+            "entity_name": a.entity_name,
+            "evidence_quote": a.evidence_quote,
+            "evidence_date": a.evidence_date,
+            "verification_status": a.verification_status,
+            "rejection_reason": a.rejection_reason,
+            "llm_verdict": (a.extracted_signals or {}).get("llm_verdict"),
+        }
+        for r, a in rows
+    ]
+
+
+@router.get("/reports/weekly")
+def weekly_report(
+    product_id: int | None = None,
+    format: Literal["json", "csv"] = "json",
+    days: int = 7,
+    db: Session = Depends(get_db),
+):
+    cutoff = utcnow() - timedelta(days=max(1, min(days, 90)))
+    lead_q = select(QualifiedLead).where(
+        QualifiedLead.ground_truth_buyer.is_(None),
+        QualifiedLead.created_at >= cutoff,
+    )
+    if product_id is not None:
+        lead_q = lead_q.where(QualifiedLead.product_id == product_id)
+    leads = db.execute(lead_q.order_by(QualifiedLead.priority_score.desc())).scalars().all()
+
+    cost_q = select(CostLedger).where(CostLedger.created_at >= cutoff)
+    if product_id is not None:
+        cost_q = cost_q.where(CostLedger.product_id == product_id)
+    costs = db.execute(cost_q).scalars().all()
+    total_cost_usd = round(sum(float(c.cost_usd or 0.0) for c in costs), 4)
+    correct_leads = sum(
+        1 for l in leads if l.latest_outcome in ("interested", "requested_demo", "requested_quotation", "purchased")
+    )
+    wrong_leads = sum(1 for l in leads if l.latest_outcome in ("rejected", "not_qualified"))
+    cost_per_correct = round(total_cost_usd / correct_leads, 4) if correct_leads > 0 else None
+
+    rows = [
+        {
+            "lead_id": l.id,
+            "entity": l.entity,
+            "priority_tier": l.priority_tier,
+            "intent_score": l.intent_score,
+            "fit_score": l.fit_score,
+            "reason": l.signal,
+            "evidence_quote": l.evidence_quote,
+            "evidence_url": l.evidence_url,
+            "evidence_date": l.evidence_date,
+            "latest_outcome": l.latest_outcome,
+        }
+        for l in leads
+    ]
+
+    if format == "csv":
+        buf = io.StringIO()
+        fieldnames = [
+            "lead_id",
+            "entity",
+            "priority_tier",
+            "intent_score",
+            "fit_score",
+            "reason",
+            "evidence_quote",
+            "evidence_url",
+            "evidence_date",
+            "latest_outcome",
+        ]
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: neutralize_csv_cell(v) for k, v in row.items()})
+        buf.seek(0)
+        return StreamingResponse(
+            iter([buf.getvalue()]),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": "attachment; filename=intentradar_weekly_report.csv"},
+        )
+
+    return {
+        "window_days": days,
+        "total_leads": len(rows),
+        "high_priority_leads": sum(1 for l in leads if l.priority_tier == "high_priority"),
+        "correct_leads": correct_leads,
+        "wrong_leads": wrong_leads,
+        "total_cost_usd": total_cost_usd,
+        "cost_per_correct_lead": cost_per_correct,
+        "leads": rows,
+    }
 
 
 def _serialize_job(job: BackgroundJob) -> dict[str, Any]:

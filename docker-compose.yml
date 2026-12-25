@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-intent_pass_change_me}
       POSTGRES_DB: intent_db
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -16,47 +16,44 @@ services:
       timeout: 5s
       retries: 10
 
-  redis:
-    image: redis:7-alpine
-    container_name: intent_redis
+  # Unmodified SearXNG service — bound strictly to loopback (NOT exposed to the public internet)
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: intent_searxng
     ports:
-      - "6379:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
-  mlflow:
-    image: ghcr.io/mlflow/mlflow:v2.19.0
-    container_name: intent_mlflow
-    ports:
-      - "5000:5000"
-    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:///mlflow.db
+      - "127.0.0.1:8888:8080"
+    volumes:
+      - ./searxng:/etc/searxng:rw
+    environment:
+      SEARXNG_BASE_URL: http://127.0.0.1:8888/
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
 
   backend:
     build:
       context: ./backend
     container_name: intent_backend
-    env_file:
-      - .env.example
     environment:
-      ENVIRONMENT: ${ENVIRONMENT:-production}
-      API_AUTH_KEY: ${API_AUTH_KEY:-change-me-strong-api-key}
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      API_AUTH_KEY: ${API_AUTH_KEY:-}
       RATE_LIMIT_ENABLED: "true"
       DATABASE_URL: postgresql+psycopg://intent_user:${POSTGRES_PASSWORD:-intent_pass_change_me}@postgres:5432/intent_db
-      REDIS_URL: redis://redis:6379/0
-      MLFLOW_TRACKING_URI: http://mlflow:5000
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
-      REDDIT_CLIENT_ID: ${REDDIT_CLIENT_ID:-}
-      REDDIT_CLIENT_SECRET: ${REDDIT_CLIENT_SECRET:-}
+      SEARXNG_BASE_URL: http://searxng:8080
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')\""]
@@ -64,15 +61,35 @@ services:
       timeout: 5s
       retries: 5
 
+  worker:
+    build:
+      context: ./backend
+    container_name: intent_worker
+    command: ["python", "worker.py"]
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      DATABASE_URL: postgresql+psycopg://intent_user:${POSTGRES_PASSWORD:-intent_pass_change_me}@postgres:5432/intent_db
+      SEARXNG_BASE_URL: http://searxng:8080
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      searxng:
+        condition: service_started
+
   frontend:
     build:
       context: ./frontend
     container_name: intent_frontend
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     environment:
       VITE_API_URL: http://localhost:8000
-      VITE_API_KEY: ${API_AUTH_KEY:-}
     depends_on:
       backend:
         condition: service_healthy

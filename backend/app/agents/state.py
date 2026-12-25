@@ -3,9 +3,12 @@ from typing import Any, TypedDict
 
 class CandidateDocument(TypedDict, total=False):
     source_type: str
+    source_id: str | None
     source_url: str
     source_title: str
     raw_text: str
+    clean_text: str | None
+    query_id: int | None
     author_hint: str | None
     company_hint: str | None
     published_at: str | None
