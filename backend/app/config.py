@@ -33,14 +33,16 @@ class Settings(BaseSettings):
     rate_limit_default_per_min: int = 120
     rate_limit_expensive_per_min: int = 15
 
-    # Hybrid AI layer (single shared provider to respect 16GB RAM constraint)
-    llm_provider: str = "auto"  # local_nlp | openai | gemini | ollama | auto
+    # Hybrid AI layer (LLM Judge; keys strictly from environment variables, never hardcoded)
+    llm_provider: str = "auto"  # openai | gemini | ollama | auto | disabled
     openai_api_key: str = ""
     openai_model: str = "gpt-4o-mini"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.0-flash"
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "llama3.2:3b"
+    llm_timeout_seconds: float = 8.0
+    vercel_pipeline_timeout_seconds: float = 22.0
 
     # Web Crawling & Browser Automation
     enable_crawl4ai: bool = True

@@ -155,6 +155,11 @@ export function SourcesQualityPanel({ connectors, sourceQuality }: Props) {
                     <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 text-emerald-300">
                       {c.cost}
                     </span>
+                    {c.runtime_status === 'DISABLED' && (
+                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                        DISABLED
+                      </span>
+                    )}
                     {c.runtime_status === 'AUTH_REQUIRED' && (
                       <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
                         AUTH_REQUIRED

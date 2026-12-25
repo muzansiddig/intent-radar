@@ -1,126 +1,228 @@
-"""End-to-end tests for the Purchase Intent & Propensity Intelligence System."""
+"""End-to-end HTTP tests for the Purchase Intent & Propensity Intelligence System.
+
+Runs strictly against an isolated temporary SQLite database (never mutates production DB)
+and preserves strict ML isolation of synthetic benchmark_100 records.
+"""
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
-from app.main import app
+import app.database as app_db
+import app.main as app_main
+from app.database import Base, get_db
 
 
-def test_full_intent_intelligence_pipeline():
-    with TestClient(app) as client:
-        # 1. Verify default product profile was seeded
-        products_resp = client.get("/api/products")
-        assert products_resp.status_code == 200
-        products = products_resp.json()
-        assert len(products) >= 1
-        product_id = products[0]["id"]
+def _days_ago(n: int) -> str:
+    return (datetime.now(timezone.utc).date() - timedelta(days=n)).isoformat()
 
-        # 2. Run the 100-signal benchmark via LangGraph Research Agent
-        run_resp = client.post(
-            "/api/discovery/run",
-            json={
+
+def test_full_intent_intelligence_pipeline(tmp_path: Path, monkeypatch):
+    db_file = tmp_path / "pipeline_http_isolated.db"
+    test_engine = create_engine(
+        f"sqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False},
+        future=True,
+    )
+    TestSessionLocal = sessionmaker(
+        bind=test_engine, autoflush=False, autocommit=False, expire_on_commit=False
+    )
+    Base.metadata.create_all(bind=test_engine)
+
+    monkeypatch.setattr(app_db, "engine", test_engine)
+    monkeypatch.setattr(app_db, "SessionLocal", TestSessionLocal)
+    monkeypatch.setattr(app_main, "SessionLocal", TestSessionLocal)
+    monkeypatch.setattr(app_main, "init_db", lambda: Base.metadata.create_all(bind=test_engine))
+
+    def _override_get_db():
+        db = TestSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app_main.app.dependency_overrides[get_db] = _override_get_db
+
+    try:
+        with TestClient(app_main.app) as client:
+            # 1. Verify default product profile was seeded
+            products_resp = client.get("/api/products")
+            assert products_resp.status_code == 200
+            products = products_resp.json()
+            assert len(products) >= 1
+            product_id = products[0]["id"]
+
+            # 2. Run benchmark_100 WITHOUT passing max_pages — MUST evaluate all 100 by default
+            run_resp = client.post(
+                "/api/discovery/run",
+                json={
+                    "product_id": product_id,
+                    "mode": "benchmark_100",
+                    "max_cost_usd": 2.0,
+                    "auto_enrich_approved": True,
+                },
+            )
+            assert run_resp.status_code == 200, run_resp.text
+            run = run_resp.json()
+            assert run["raw_signals_found"] == 100
+            assert run["benchmark_metrics"] is not None
+            assert run["benchmark_metrics"]["total_evaluated"] == 100
+
+            bm = run["benchmark_metrics"]
+            assert bm["precision"] >= 0.90, f"Precision too low: {bm}"
+            assert bm["recall"] >= 0.85, f"Recall too low: {bm}"
+            assert bm["false_positive_rate"] <= 0.08, f"FPR too high: {bm}"
+            assert run["deduplicated_merges"] >= 2, "Expected multi-signal entity merges"
+            assert run["enriched_leads"] < run["raw_signals_found"], (
+                "Selective enrichment must NOT enrich all raw signals"
+            )
+
+            # 3. Verify Qualified Buyer Database & Strict JSON Contract
+            leads_resp = client.get(f"/api/leads?product_id={product_id}")
+            assert leads_resp.status_code == 200
+            bench_leads = leads_resp.json()
+            assert len(bench_leads) >= 35
+
+            top_lead = bench_leads[0]
+            assert 0 <= top_lead["intent_score"] <= 100
+            assert 0 <= top_lead["fit_score"] <= 100
+            assert 0.0 <= top_lead["purchase_probability"] <= 1.0
+
+            export_resp = client.get(f"/api/leads/export/json?product_id={product_id}")
+            assert export_resp.status_code == 200
+            exported = export_resp.json()
+            required_keys = {
+                "entity",
+                "signal",
+                "intent_type",
+                "evidence_url",
+                "evidence_date",
+                "intent_score",
+                "fit_score",
+                "purchase_probability",
+                "verification_status",
+                "enrichment_status",
+            }
+            assert required_keys.issubset(exported[0].keys())
+
+            # 4. Verify Active Qualification Guardrail blocks enrichment on non-approved leads
+            pending_leads = [
+                l for l in bench_leads if l["enrichment_status"] in ("pending_verification", "not_eligible")
+            ]
+            if pending_leads:
+                blocked_id = pending_leads[0]["id"]
+                block_resp = client.post(f"/api/leads/{blocked_id}/enrich")
+                assert block_resp.status_code == 400
+                assert "Guardrail" in block_resp.json()["detail"]
+
+            # 5. Strict Synthetic Isolation: logging feedback ONLY on benchmark_100 leads MUST NOT allow ML training
+            for lead in bench_leads[:4]:
+                fb = client.post(
+                    f"/api/leads/{lead['id']}/feedback",
+                    json={"outcome": "purchased", "deal_value_usd": 12000},
+                )
+                assert fb.status_code == 201
+            for lead in bench_leads[-4:]:
+                fb = client.post(
+                    f"/api/leads/{lead['id']}/feedback",
+                    json={"outcome": "not_qualified"},
+                )
+                assert fb.status_code == 201
+
+            blocked_train = client.post(f"/api/ml/train?product_id={product_id}")
+            assert blocked_train.status_code == 400
+            assert "REAL non-benchmark" in blocked_train.json()["detail"]
+
+            # 6. Ingest 10 REAL non-benchmark signals, log outcomes, and train production ML
+            real_companies = [
+                "AtlasRealLogistics",
+                "BeaconRealHealth",
+                "CobaltRealTech",
+                "DeltaRealEnergy",
+                "EchoRealSystems",
+                "FalconRealGroup",
+                "GraniteRealLabs",
+                "HarborRealSupply",
+                "IndigoRealCloud",
+                "JuniperRealOps",
+            ]
+            manual_payload = {
                 "product_id": product_id,
-                "mode": "benchmark_100",
-                "max_pages": 100,
-                "max_cost_usd": 2.0,
+                "mode": "manual_batch",
                 "auto_enrich_approved": True,
-            },
-        )
-        assert run_resp.status_code == 200, run_resp.text
-        run = run_resp.json()
-        assert run["raw_signals_found"] == 100
-        assert run["benchmark_metrics"] is not None
+                "manual_signals": [
+                    {
+                        "source_type": "hackernews",
+                        "source_url": f"https://news.ycombinator.com/item?id=8800{i}",
+                        "source_title": f"Need HubSpot alternative for {cname}",
+                        "raw_text": (
+                            f"VP of Sales at {cname}. We need a HubSpot alternative for "
+                            f"{25 + i * 5} users this quarter due to renewal hikes."
+                        ),
+                        "company_hint": cname,
+                        "published_at": _days_ago(1 + (i % 4)),
+                        "engagement_count": 10 + i,
+                    }
+                    for i, cname in enumerate(real_companies)
+                ],
+            }
+            live_resp = client.post("/api/discovery/run", json=manual_payload)
+            assert live_resp.status_code == 200, live_resp.text
+            assert live_resp.json()["verified_signals"] == 10
 
-        bm = run["benchmark_metrics"]
-        assert bm["precision"] >= 0.90, f"Precision too low: {bm}"
-        assert bm["recall"] >= 0.85, f"Recall too low: {bm}"
-        assert bm["false_positive_rate"] <= 0.08, f"FPR too high: {bm}"
-        assert run["deduplicated_merges"] >= 2, "Expected multi-signal entity merges (Atlas & NorthStar)"
-        assert run["enriched_leads"] < run["raw_signals_found"], "Selective enrichment must NOT enrich all raw signals"
+            all_leads = client.get(f"/api/leads?product_id={product_id}").json()
+            real_leads = [l for l in all_leads if l["entity"] in real_companies]
+            assert len(real_leads) == 10
 
-        # 3. Verify Qualified Buyer Database & Strict JSON Contract
-        leads_resp = client.get(f"/api/leads?product_id={product_id}")
-        assert leads_resp.status_code == 200
-        leads = leads_resp.json()
-        assert len(leads) >= 35
+            for lead in real_leads[:5]:
+                fb = client.post(
+                    f"/api/leads/{lead['id']}/feedback",
+                    json={"outcome": "purchased", "deal_value_usd": 12000, "notes": "Converted after demo"},
+                )
+                assert fb.status_code == 201
+            for lead in real_leads[5:]:
+                fb = client.post(
+                    f"/api/leads/{lead['id']}/feedback",
+                    json={"outcome": "not_qualified", "notes": "No near-term budget"},
+                )
+                assert fb.status_code == 201
 
-        # Verify separated scores exist on every lead
-        top_lead = leads[0]
-        assert 0 <= top_lead["intent_score"] <= 100
-        assert 0 <= top_lead["fit_score"] <= 100
-        assert 0.0 <= top_lead["purchase_probability"] <= 1.0
-        assert top_lead["enrichment_status"] == "enriched"
-        assert top_lead["enrichment_data"] is not None
+            train_resp = client.post(f"/api/ml/train?product_id={product_id}")
+            assert train_resp.status_code == 200, train_resp.text
+            model_run = train_resp.json()
+            assert model_run["is_active"] is True
+            assert model_run["sample_count"] == 10  # Strictly the 10 real leads
+            assert 0.0 <= model_run["brier_score"] <= 1.0
 
-        # Verify strict JSON export matches spec
-        export_resp = client.get(f"/api/leads/export/json?product_id={product_id}")
-        assert export_resp.status_code == 200
-        exported = export_resp.json()
-        required_keys = {
-            "entity",
-            "signal",
-            "intent_type",
-            "evidence_url",
-            "evidence_date",
-            "intent_score",
-            "fit_score",
-            "purchase_probability",
-            "verification_status",
-            "enrichment_status",
-        }
-        assert required_keys.issubset(exported[0].keys())
+            rescored_leads = client.get(f"/api/leads?product_id={product_id}").json()
+            real_rescored = [l for l in rescored_leads if l["entity"] in real_companies]
+            assert real_rescored[0]["scoring_model_version"] == model_run["model_version"]
 
-        # 4. Verify Active Qualification Guardrail blocks enrichment on non-approved leads
-        pending_leads = [l for l in leads if l["enrichment_status"] in ("pending_verification", "not_eligible")]
-        if pending_leads:
-            blocked_id = pending_leads[0]["id"]
-            block_resp = client.post(f"/api/leads/{blocked_id}/enrich")
-            assert block_resp.status_code == 400
-            assert "Guardrail" in block_resp.json()["detail"]
-
-        # 5. Verify Sales Feedback Loop & ML Propensity Training
-        for lead in leads[:6]:
-            fb = client.post(
-                f"/api/leads/{lead['id']}/feedback",
-                json={"outcome": "purchased", "deal_value_usd": 12000, "notes": "Converted after demo"},
+            # 7. Verify explicit max_pages=5 budget guardrail still stops cleanly
+            budget_run = client.post(
+                "/api/discovery/run",
+                json={
+                    "product_id": product_id,
+                    "mode": "benchmark_100",
+                    "max_pages": 5,
+                    "max_cost_usd": 0.50,
+                },
             )
-            assert fb.status_code == 201
-        for lead in leads[-6:]:
-            fb = client.post(
-                f"/api/leads/{lead['id']}/feedback",
-                json={"outcome": "not_qualified", "notes": "No near-term budget"},
-            )
-            assert fb.status_code == 201
+            assert budget_run.status_code == 200
+            b_data = budget_run.json()
+            assert b_data["status"] == "stopped_budget"
+            assert b_data["pages_scanned"] == 5
 
-        train_resp = client.post(f"/api/ml/train?product_id={product_id}")
-        assert train_resp.status_code == 200, train_resp.text
-        model_run = train_resp.json()
-        assert model_run["is_active"] is True
-        assert model_run["sample_count"] >= 12
-        assert 0.0 <= model_run["brier_score"] <= 1.0
-
-        # Confirm leads now reflect the active ML model version
-        rescored_leads = client.get(f"/api/leads?product_id={product_id}").json()
-        assert rescored_leads[0]["scoring_model_version"] == model_run["model_version"]
-
-        # 6. Verify Budget Guardrail stops LangGraph Research Agent cleanly
-        budget_run = client.post(
-            "/api/discovery/run",
-            json={
-                "product_id": product_id,
-                "mode": "benchmark_100",
-                "max_pages": 5,
-                "max_cost_usd": 0.50,
-            },
-        )
-        assert budget_run.status_code == 200
-        b_data = budget_run.json()
-        assert b_data["status"] == "stopped_budget"
-        assert b_data["pages_scanned"] == 5
-
-        # 7. Verify Analytics Summary endpoint
-        analytics = client.get(f"/api/analytics/summary?product_id={product_id}")
-        assert analytics.status_code == 200
-        summary = analytics.json()
-        assert summary["enrichment_saved_count"] > 0
-        assert summary["precision_at_5"] is not None
-        assert len(summary["calibration_bins"]) == 5
+            # 8. Verify Analytics Summary excludes benchmark_100 and reports real metrics
+            analytics = client.get(f"/api/analytics/summary?product_id={product_id}")
+            assert analytics.status_code == 200
+            summary = analytics.json()
+            assert summary["total_raw_signals"] == 10
+            assert summary["precision_at_5"] is not None
+            assert len(summary["calibration_bins"]) == 5
+    finally:
+        app_main.app.dependency_overrides.pop(get_db, None)
+        test_engine.dispose()

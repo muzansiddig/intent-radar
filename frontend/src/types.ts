@@ -202,6 +202,7 @@ export interface SourceConnectorMeta {
   cost: string
   description_ar: string
   docs_url: string
+  enabled?: boolean
   default_enabled: boolean
   requires_auth?: boolean
   auth_configured?: boolean

@@ -150,11 +150,13 @@ def test_end_to_end_pipeline_and_100_signal_benchmark(tmp_path: Path):
         assert budget_run.status == "stopped_budget"
         assert budget_run.pages_scanned == 5
 
-        # 7. Verify 12 Connectors metadata (Reddit explicitly AUTH_REQUIRED)
+        # 7. Verify 12 Connectors metadata (ONLY HN, GitHub, Stack Exchange enabled; others DISABLED)
         connectors_meta = discovery.list_source_connectors()
         assert len(connectors_meta) == 12
+        enabled_ids = {c["id"] for c in connectors_meta if c["enabled"]}
+        assert enabled_ids == {"hackernews", "github", "stackexchange"}
         reddit_meta = next(c for c in connectors_meta if c["id"] == "reddit")
-        assert reddit_meta["runtime_status"] == "AUTH_REQUIRED"
+        assert reddit_meta["runtime_status"] == "DISABLED"
 
         # 8. Verify Analytics Summary excludes benchmark_100 by default & includes response/demo rates
         summary = analytics.analytics_summary(product_id=product_id, db=db)

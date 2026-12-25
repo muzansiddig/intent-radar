@@ -17,7 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from app.agents.crawlers import crawl_single_url, run_async
 from app.agents.state import CandidateDocument, ResearchAgentState
 from app.benchmark.dataset_100 import get_benchmark_100_signals
-from app.connectors.registry import get_connector
+from app.connectors.registry import SOURCE_REGISTRY, get_connector, is_connector_enabled
 
 # Transparent per-operation estimated cost (USD) for budget guardrail governance
 COST_PER_API_QUERY = 0.002
@@ -75,10 +75,11 @@ def plan_queries_node(state: ResearchAgentState) -> dict[str, Any]:
 def collect_candidates_node(state: ResearchAgentState) -> dict[str, Any]:
     """Node 2: Gather candidate content via Crawlers/APIs within strict budget & attempt limits."""
     mode = state.get("mode", "benchmark_100")
-    max_pages = int(state.get("max_pages", 20))
+    default_pages = 100 if mode == "benchmark_100" else 20
+    max_pages = int(state.get("max_pages") or default_pages)
     max_cost = float(state.get("max_cost_usd", 0.50))
     max_attempts = int(state.get("max_attempts", 3))
-    sources = state.get("sources") or ["hackernews", "reddit"]
+    sources = state.get("sources") or ["hackernews", "github", "stackexchange"]
     trace = list(state.get("trace", []))
 
     pages_scanned = int(state.get("pages_scanned", 0))
@@ -180,6 +181,15 @@ def collect_candidates_node(state: ResearchAgentState) -> dict[str, Any]:
         connector_statuses: list[dict[str, Any]] = []
 
         for src_id in sources:
+            if src_id in SOURCE_REGISTRY and not is_connector_enabled(src_id):
+                connector_statuses.append(
+                    {
+                        "source_id": src_id,
+                        "status": "DISABLED",
+                        "error": "Connector is disabled (enabled sources: hackernews, github, stackexchange)",
+                    }
+                )
+                continue
             connector = get_connector(src_id)
             if not connector:
                 connector_statuses.append(

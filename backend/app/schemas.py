@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.security import strip_dangerous_markup, validate_url_scheme_and_format
 
@@ -84,11 +84,17 @@ class DiscoveryRunRequest(BaseModel):
     connector_config: dict[str, Any] = Field(default_factory=dict)
     urls: list[str] = Field(default_factory=list)
     manual_signals: list[ManualSignalInput] = Field(default_factory=list)
-    max_pages: int = Field(default=20, ge=1, le=150)
+    max_pages: int | None = Field(default=None, ge=1, le=150)
     max_cost_usd: float = Field(default=0.50, ge=0.01, le=50.0)
     max_attempts: int = Field(default=3, ge=1, le=10)
     use_browser_fallback: bool = False
     auto_enrich_approved: bool = True
+
+    @model_validator(mode="after")
+    def _resolve_mode_defaults(self) -> "DiscoveryRunRequest":
+        if self.max_pages is None:
+            self.max_pages = 100 if self.mode == "benchmark_100" else 20
+        return self
 
     @field_validator("urls")
     @classmethod

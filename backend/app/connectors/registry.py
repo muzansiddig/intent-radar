@@ -65,8 +65,20 @@ SOURCE_TYPE_STRENGTH_MAP: dict[str, str] = {
 }
 
 
-def get_connector(source_id: str) -> BaseSourceConnector | None:
-    return SOURCE_REGISTRY.get(source_id)
+# Only high-signal public developer/product discussion sources are enabled by default.
+# All other connectors are explicitly disabled to maximize precision.
+ENABLED_SOURCE_IDS: frozenset[str] = frozenset({"hackernews", "github", "stackexchange"})
+
+
+def is_connector_enabled(source_id: str) -> bool:
+    return (source_id or "").strip().lower() in ENABLED_SOURCE_IDS
+
+
+def get_connector(source_id: str, include_disabled: bool = False) -> BaseSourceConnector | None:
+    key = (source_id or "").strip().lower()
+    if not include_disabled and key not in ENABLED_SOURCE_IDS:
+        return None
+    return SOURCE_REGISTRY.get(key)
 
 
 def get_source_strength_tier(source_type: str) -> str:
@@ -74,18 +86,12 @@ def get_source_strength_tier(source_type: str) -> str:
 
 
 def list_connectors_metadata() -> list[dict[str, Any]]:
-    from app.config import get_settings
-
-    settings = get_settings()
     out = []
     for conn in SOURCE_REGISTRY.values():
         m = conn.meta
         policy = SOURCE_STRENGTH_POLICY[m.strength_tier]
-        auth_ready = True
-        runtime_status = "READY"
-        if m.id == "reddit" and not (settings.reddit_client_id and settings.reddit_client_secret):
-            auth_ready = False
-            runtime_status = "AUTH_REQUIRED"
+        enabled = m.id in ENABLED_SOURCE_IDS
+        runtime_status = "READY" if enabled else "DISABLED"
         out.append(
             {
                 "id": m.id,
@@ -98,9 +104,10 @@ def list_connectors_metadata() -> list[dict[str, Any]]:
                 "cost": m.cost,
                 "description_ar": m.description_ar,
                 "docs_url": m.docs_url,
-                "default_enabled": m.default_enabled,
+                "enabled": enabled,
+                "default_enabled": enabled,
                 "requires_auth": m.requires_auth,
-                "auth_configured": auth_ready,
+                "auth_configured": enabled,
                 "runtime_status": runtime_status,
             }
         )

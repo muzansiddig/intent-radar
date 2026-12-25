@@ -55,7 +55,9 @@ def analytics_summary(
 
     verified_signals = sum(1 for a in assessments if a.verification_status == "verified")
     rejected_signals = sum(1 for a in assessments if a.verification_status == "rejected")
-    revisit_signals = sum(1 for a in assessments if a.verification_status == "revisit")
+    revisit_signals = sum(
+        1 for a in assessments if a.verification_status in ("revisit", "needs_review")
+    )
 
     high_priority = sum(1 for l in leads if l.priority_tier == "high_priority")
     needs_verification = sum(1 for l in leads if l.priority_tier == "needs_verification")

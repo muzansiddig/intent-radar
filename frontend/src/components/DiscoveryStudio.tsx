@@ -67,7 +67,7 @@ export function DiscoveryStudio({
       const payload: Record<string, unknown> = {
         product_id: product.id,
         mode,
-        max_pages: maxPages,
+        max_pages: mode === 'benchmark_100' ? 100 : maxPages,
         max_cost_usd: maxCost,
         auto_enrich_approved: autoEnrich,
       }
@@ -203,30 +203,40 @@ export function DiscoveryStudio({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
                 {connectors.map((c) => {
-                  const checked = sources.includes(c.id)
+                  const isEnabled = c.enabled !== false && c.runtime_status !== 'DISABLED'
+                  const checked = isEnabled && sources.includes(c.id)
                   return (
                     <label
                       key={c.id}
-                      className={`flex items-start gap-2.5 p-2.5 rounded-xl border cursor-pointer transition ${
-                        checked
-                          ? 'border-emerald-500/50 bg-emerald-500/10 text-white'
-                          : 'border-slate-800 bg-slate-900/50 text-slate-400 hover:border-slate-700'
+                      className={`flex items-start gap-2.5 p-2.5 rounded-xl border transition ${
+                        !isEnabled
+                          ? 'border-slate-800/60 bg-slate-950/40 text-slate-500 opacity-60 cursor-not-allowed'
+                          : checked
+                            ? 'border-emerald-500/50 bg-emerald-500/10 text-white cursor-pointer'
+                            : 'border-slate-800 bg-slate-900/50 text-slate-400 hover:border-slate-700 cursor-pointer'
                       }`}
                     >
                       <input
                         type="checkbox"
                         checked={checked}
-                        onChange={(e) =>
+                        disabled={!isEnabled}
+                        onChange={(e) => {
+                          if (!isEnabled) return
                           setSources((prev) =>
                             e.target.checked ? [...prev, c.id] : prev.filter((s) => s !== c.id),
                           )
-                        }
+                        }}
                         className="accent-emerald-500 mt-0.5"
                       />
                       <div className="min-w-0 flex-1">
                         <div className="font-semibold text-xs truncate flex items-center gap-1.5">
                           <span className="truncate">{c.name_ar}</span>
-                          {c.runtime_status === 'AUTH_REQUIRED' && (
+                          {!isEnabled && (
+                            <span className="shrink-0 text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                              DISABLED
+                            </span>
+                          )}
+                          {isEnabled && c.runtime_status === 'AUTH_REQUIRED' && (
                             <span className="shrink-0 text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
                               AUTH_REQUIRED
                             </span>

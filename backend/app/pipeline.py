@@ -13,6 +13,8 @@ Discovery Controller
 
 from __future__ import annotations
 
+import os
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -23,6 +25,7 @@ from app.agents.enrichment import enrich_qualified_lead
 from app.agents.qualification_agent import qualify_raw_signal
 from app.agents.research_agent import run_research_agent
 from app.agents.state import ResearchAgentState
+from app.config import get_settings
 from app.models import (
     DiscoveryRun,
     LeadSignalLink,
@@ -130,6 +133,15 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
         else 0.0
     )
 
+    # Vercel Serverless timeout guard: stop issuing new external LLM calls before function timeout
+    pipeline_started = time.monotonic()
+    settings = get_settings()
+    vercel_deadline_s = (
+        float(getattr(settings, "vercel_pipeline_timeout_seconds", 22.0))
+        if os.environ.get("VERCEL")
+        else None
+    )
+
     for doc in emitted_docs:
         c_hash = compute_content_hash(doc["source_url"], doc["raw_text"])
 
@@ -164,8 +176,13 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
         db.flush()
         raw_created += 1
 
-        # 2. Separated Qualification & Evidence Verification Agent
-        assessment_data = qualify_raw_signal(raw_signal, product)
+        # 2. Separated Qualification & Authoritative LLM Judge (respecting Vercel deadline)
+        skip_reason = None
+        if vercel_deadline_s is not None and (time.monotonic() - pipeline_started) >= vercel_deadline_s:
+            skip_reason = (
+                f"Vercel runtime budget ({vercel_deadline_s:.0f}s) reached; deferred to needs_review"
+            )
+        assessment_data = qualify_raw_signal(raw_signal, product, skip_llm_reason=skip_reason)
         assessment = SignalAssessment(**assessment_data)
         db.add(assessment)
         db.flush()
@@ -187,7 +204,7 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
         if assessment.verification_status == "rejected":
             rejected_count += 1
             continue
-        if assessment.verification_status == "revisit":
+        if assessment.verification_status in ("revisit", "needs_review"):
             revisit_count += 1
             continue
 
