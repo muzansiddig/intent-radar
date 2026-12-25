@@ -13,7 +13,7 @@ from app.middleware import (
     get_rate_limiter,
 )
 from app.models import ProductProfile
-from app.routers import analytics, discovery, feedback, leads, products
+from app.routers import analytics, discovery, feedback, jobs, leads, products
 
 settings = get_settings()
 
@@ -138,6 +138,7 @@ app.include_router(discovery.router)
 app.include_router(leads.router)
 app.include_router(feedback.router)
 app.include_router(analytics.router)
+app.include_router(jobs.router)
 
 
 @app.get("/health")

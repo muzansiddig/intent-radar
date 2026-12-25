@@ -46,6 +46,12 @@ from app.scoring.ml_propensity import load_active_predictor
 from app.scoring.scoring_engine import score_buyer
 
 
+def _normalize_dedup_url(url: str) -> str:
+    from app.worker_service import normalize_url
+
+    return normalize_url(url)
+
+
 def _parse_iso_datetime(date_str: str | None) -> datetime | None:
     if not date_str:
         return None
@@ -143,17 +149,38 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
     )
 
     for doc in emitted_docs:
-        c_hash = compute_content_hash(doc["source_url"], doc["raw_text"])
+        raw_text_val = doc["raw_text"]
+        clean_text_val = doc.get("clean_text") or " ".join(raw_text_val.split())
+        source_id_val = doc.get("source_id")
+        norm_url_val = _normalize_dedup_url(doc["source_url"])
+        c_hash = compute_content_hash(norm_url_val or doc["source_url"], clean_text_val)
 
-        # Cross-run deduplication at raw signal level (allow benchmark re-runs cleanly)
+        # Cross-run deduplication: (source, source_id) -> normalized_url -> content_hash
         if req.mode != "benchmark_100":
-            existing_raw = db.execute(
-                select(RawSignal).where(
-                    RawSignal.product_id == product.id,
-                    RawSignal.content_hash == c_hash,
-                )
-            ).scalar_one_or_none()
-            if existing_raw:
+            dup_found = None
+            if source_id_val:
+                dup_found = db.execute(
+                    select(RawSignal).where(
+                        RawSignal.product_id == product.id,
+                        RawSignal.source_type == doc.get("source_type", "web"),
+                        RawSignal.source_id == str(source_id_val),
+                    )
+                ).scalar_one_or_none()
+            if dup_found is None and norm_url_val:
+                dup_found = db.execute(
+                    select(RawSignal).where(
+                        RawSignal.product_id == product.id,
+                        RawSignal.normalized_url == norm_url_val,
+                    )
+                ).scalar_one_or_none()
+            if dup_found is None:
+                dup_found = db.execute(
+                    select(RawSignal).where(
+                        RawSignal.product_id == product.id,
+                        RawSignal.content_hash == c_hash,
+                    )
+                ).scalar_one_or_none()
+            if dup_found:
                 skipped_duplicate_raw += 1
                 continue
 
@@ -161,15 +188,20 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
             run_id=run.id,
             product_id=product.id,
             source_type=doc.get("source_type", "web"),
+            source_id=str(source_id_val) if source_id_val is not None else None,
             source_url=doc["source_url"],
+            normalized_url=norm_url_val or None,
             source_title=doc.get("source_title", ""),
-            raw_text=doc["raw_text"],
+            raw_text=raw_text_val,
+            clean_text=clean_text_val,
             author_hint=doc.get("author_hint"),
             company_hint=doc.get("company_hint"),
             published_at=_parse_iso_datetime(doc.get("published_at")),
             crawler_engine=doc.get("crawler_engine", "httpx"),
             engagement_count=int(doc.get("engagement_count", 0)),
             content_hash=c_hash,
+            query_id=doc.get("query_id"),
+            stage="raw",
             ground_truth_buyer=doc.get("ground_truth_buyer"),
         )
         db.add(raw_signal)
@@ -186,6 +218,14 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
         assessment = SignalAssessment(**assessment_data)
         db.add(assessment)
         db.flush()
+
+        # Stage tracking: raw -> filtered -> judged -> lead
+        if assessment.extraction_method == "regex_prefilter":
+            raw_signal.stage = "filtered"
+            raw_signal.stage_rejection_reason = assessment.rejection_reason
+        else:
+            raw_signal.stage = "judged"
+            raw_signal.stage_rejection_reason = assessment.rejection_reason
 
         # Track benchmark accuracy if ground_truth_buyer is provided
         gt = doc.get("ground_truth_buyer")
@@ -209,6 +249,8 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
             continue
 
         verified_count += 1
+        raw_signal.stage = "lead"
+        raw_signal.stage_rejection_reason = None
 
         # 3. Entity Resolution & Deduplication across sources
         matched_lead = find_matching_lead(

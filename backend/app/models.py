@@ -32,8 +32,9 @@ class ProductProfile(Base):
     competitors: Mapped[list] = mapped_column(JSON, default=list)
     intent_keywords: Mapped[list] = mapped_column(JSON, default=list)
     negative_keywords: Mapped[list] = mapped_column(JSON, default=list)
-    high_priority_threshold: Mapped[float] = mapped_column(Float, default=80.0)
-    verify_threshold: Mapped[float] = mapped_column(Float, default=60.0)
+    high_priority_threshold: Mapped[float] = mapped_column(Float, default=70.0)
+    high_fit_threshold: Mapped[float] = mapped_column(Float, default=60.0)
+    verify_threshold: Mapped[float] = mapped_column(Float, default=55.0)
     recency_window_days: Mapped[int] = mapped_column(Integer, default=45)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -79,16 +80,25 @@ class RawSignal(Base):
     run_id: Mapped[int] = mapped_column(ForeignKey("discovery_runs.id"), index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("product_profiles.id"), index=True)
     source_type: Mapped[str] = mapped_column(String(50), default="web")
+    source_id: Mapped[str | None] = mapped_column(String(250), nullable=True, index=True)
     source_url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    normalized_url: Mapped[str | None] = mapped_column(String(1000), nullable=True, index=True)
     source_title: Mapped[str] = mapped_column(String(500), default="")
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
-    author_hint: Mapped[str | None] = mapped_column(String(250), nullable=True)
+    clean_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    author_hint: Mapped[str | None] = mapped_column(String(250), nullable=True, index=True)
     company_hint: Mapped[str | None] = mapped_column(String(250), nullable=True)
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     crawler_engine: Mapped[str] = mapped_column(String(50), default="httpx")
     engagement_count: Mapped[int] = mapped_column(Integer, default=0)
     content_hash: Mapped[str] = mapped_column(String(64), index=True)
+    query_id: Mapped[int | None] = mapped_column(
+        ForeignKey("search_queries.id"), nullable=True, index=True
+    )
+    stage: Mapped[str] = mapped_column(String(24), default="raw", index=True)  # raw | filtered | judged | lead
+    stage_rejection_reason: Mapped[str | None] = mapped_column(String(400), nullable=True)
+    text_purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ground_truth_buyer: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     run: Mapped["DiscoveryRun"] = relationship(back_populates="raw_signals")
@@ -222,3 +232,97 @@ class ModelRun(Base):
     artifact_path: Mapped[str] = mapped_column(String(500), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SearchQuery(Base):
+    """Product-generated search query with Beta(1 + correct, 1 + wrong) Thompson sampling state.
+    Updated STRICTLY from human user feedback (never from LLM self-judgments)."""
+
+    __tablename__ = "search_queries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("product_profiles.id"), index=True)
+    query_text: Mapped[str] = mapped_column(String(400), nullable=False)
+    query_type: Mapped[str] = mapped_column(String(40), nullable=False)  # alternative | complaint | recommendation | tender
+    language: Mapped[str] = mapped_column(String(20), default="en")  # en | ar_msa | ar_eg | ar_gulf | ar_sd
+    alpha_correct: Mapped[int] = mapped_column(Integer, default=0)
+    beta_wrong: Mapped[int] = mapped_column(Integer, default=0)
+    pages_fetched: Mapped[int] = mapped_column(Integer, default=0)
+    accepted_leads: Mapped[int] = mapped_column(Integer, default=0)
+    pages_since_last_accept: Mapped[int] = mapped_column(Integer, default=0)
+    is_paused: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    pause_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    checkpoint_cursor: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BackgroundJob(Base):
+    """Database-backed job queue bridging Vercel API -> local/VPS Python Worker.
+    Claimed atomically so two concurrent workers can NEVER execute the same job."""
+
+    __tablename__ = "jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    product_id: Mapped[int | None] = mapped_column(ForeignKey("product_profiles.id"), nullable=True, index=True)
+    job_type: Mapped[str] = mapped_column(String(40), default="discovery")  # discovery | retention_cleanup
+    status: Mapped[str] = mapped_column(String(30), default="queued", index=True)  # queued | running | completed | failed | cancelled
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    claimed_by: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    result_run_id: Mapped[int | None] = mapped_column(ForeignKey("discovery_runs.id"), nullable=True)
+    stop_reason: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    progress_log: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CostLedger(Base):
+    """Daily operational budget ledger (queries, pages, and LLM USD cost)."""
+
+    __tablename__ = "cost_ledger"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    product_id: Mapped[int | None] = mapped_column(ForeignKey("product_profiles.id"), nullable=True, index=True)
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True, index=True)
+    provider: Mapped[str] = mapped_column(String(60), nullable=False)
+    operation: Mapped[str] = mapped_column(String(40), nullable=False)  # search_query | page_fetch | llm_judge
+    cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    units: Mapped[int] = mapped_column(Integer, default=1)
+    recorded_date: Mapped[str] = mapped_column(String(10), index=True)  # YYYY-MM-DD (UTC)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WorkerHeartbeat(Base):
+    """Tracks background worker liveness and daily schedule configuration."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    status: Mapped[str] = mapped_column(String(30), default="idle")  # idle | running | stopped
+    current_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    schedule_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    schedule_interval_hours: Mapped[int] = mapped_column(Integer, default=24)
+    last_scheduled_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class SuggestedDomain(Base):
+    """New external domains discovered via web search that yielded accepted signals.
+    Always proposed to the user for explicit approval before becoming a permanent source."""
+
+    __tablename__ = "suggested_domains"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("product_profiles.id"), index=True)
+    domain: Mapped[str] = mapped_column(String(250), nullable=False, index=True)
+    sample_url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    hits_count: Mapped[int] = mapped_column(Integer, default=1)
+    accepted_count: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(24), default="suggested", index=True)  # suggested | approved | rejected
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

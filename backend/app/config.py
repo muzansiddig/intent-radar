@@ -62,10 +62,26 @@ class Settings(BaseSettings):
         "http://localhost:5175,http://127.0.0.1:5175"
     )
 
-    # Discovery guardrails
+    # Discovery & Daily Budget Guardrails (configurable)
     default_max_pages: int = 20
     default_max_cost_usd: float = 0.50
     default_max_attempts: int = 3
+    daily_max_queries: int = 50
+    daily_max_pages: int = 200
+    daily_max_cost_usd: float = 1.00
+    rejected_retention_days: int = 30
+
+    # Search Providers (SearXNG local Docker + optional official web search API)
+    searxng_base_url: str = "http://127.0.0.1:8888"
+    searxng_enabled: bool = True
+    fallback_search_api_url: str = ""
+    fallback_search_api_key: str = ""
+    per_domain_delay_seconds: float = 1.0
+
+    # Worker settings
+    worker_poll_interval_seconds: float = 5.0
+    worker_schedule_interval_hours: int = 24
+    worker_heartbeat_stale_seconds: int = 120
 
     # Active Qualification thresholds (configurable; high priority requires BOTH Intent & Fit)
     high_priority_threshold: float = 70.0

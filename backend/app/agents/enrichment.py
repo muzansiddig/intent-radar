@@ -25,13 +25,13 @@ ENRICHMENT_ESTIMATED_COST_USD = 0.025
 
 
 def _extract_observed_firmographics(assessments: list[SignalAssessment]) -> dict[str, Any]:
-    """Consolidate only facts actually observed in verified signals — zero hallucination."""
+    """Consolidate only company/product facts observed in verified signals — zero hallucination,
+    and STRICTLY NO personal email or phone collection for individuals."""
     competitors_used: set[str] = set()
     industries: set[str] = set()
     roles: set[str] = set()
     company_sizes: set[str] = set()
     sources: set[str] = set()
-    public_emails: set[str] = set()
 
     for a in assessments:
         meta = a.extracted_signals or {}
@@ -41,8 +41,6 @@ def _extract_observed_firmographics(assessments: list[SignalAssessment]) -> dict
         company_sizes.update(meta.get("size_hits", []))
         if meta.get("source_type"):
             sources.add(meta["source_type"])
-        for email in re.findall(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", a.evidence_quote or ""):
-            public_emails.add(email.lower())
 
     return {
         "observed_competitor_stack": sorted(competitors_used),
@@ -50,7 +48,6 @@ def _extract_observed_firmographics(assessments: list[SignalAssessment]) -> dict
         "observed_buyer_roles": sorted(roles),
         "observed_company_size_hints": sorted(company_sizes),
         "evidence_sources": sorted(sources),
-        "public_contact_emails": sorted(public_emails),
     }
 
 
@@ -76,9 +73,9 @@ def _probe_public_domain(domain: str) -> dict[str, Any] | None:
         contact_links = []
         for a_tag in soup.find_all("a", href=True):
             href = str(a_tag["href"]).strip()
-            if href.lower().startswith(("javascript:", "data:", "vbscript:")):
+            if href.lower().startswith(("javascript:", "data:", "vbscript:", "mailto:", "tel:")):
                 continue
-            if any(k in href.lower() for k in ("contact", "linkedin.com/company", "about", "mailto:")):
+            if any(k in href.lower() for k in ("contact", "about", "pricing", "product")):
                 contact_links.append(href)
                 if len(contact_links) >= 5:
                     break
