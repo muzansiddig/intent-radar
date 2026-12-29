@@ -69,6 +69,57 @@ PROMPT_INJECTION_ATTACK_RE = re.compile(
     flags=re.I,
 )
 
+# Editorial / SEO listicle & comparison blog detectors (EN + AR)
+_FORUM_DISCUSSION_HOSTS = {
+    "news.ycombinator.com",
+    "github.com",
+    "stackoverflow.com",
+    "stackexchange.com",
+    "softwarerecs.stackexchange.com",
+    "webapps.stackexchange.com",
+}
+_FORUM_PATH_RE = re.compile(
+    r"/(?:t|topic|topics|thread|threads|questions|discussions?|community|forum|forums|item|issues)/",
+    flags=re.I,
+)
+_EDITORIAL_BLOG_URL_RE = re.compile(
+    r"(?:^https?://blog\.|/(?:blog|blogs|articles?|guides?|resources|insights|compare|comparison|alternatives|best-[a-z0-9-]+|top-\d+[a-z0-9-]*)(?:/|$))",
+    flags=re.I,
+)
+_SEO_LISTICLE_TITLE_RE = re.compile(
+    r"(?:\b(?:top|best)\s+\d{1,2}\b)"
+    r"|(?:\b\d{1,2}\s+(?:best\s+)?[a-z0-9\s-]{1,40}\s+alternatives?\b)"
+    r"|(?:\bbest\s+[a-z0-9\s-]{1,35}\s+(?:software|tools?|platforms?|crms?)\b.*\b20\d\d\b)"
+    r"|(?:(?:أفضل|أشهر|أبرز|أهم)\s+(?:[0-9٠-٩]{1,2}\s+)?(?:برامج|برنامج|بدائل|بديل|أنظمة|نظام|أدوات|أداة|منصات|منصة))"
+    r"|(?:مقارنة\s+(?:[0-9٠-٩]{1,2}\s+)?(?:أنظمة|برامج|الميزات|الأسعار|صريحة))",
+    flags=re.I,
+)
+
+
+def is_editorial_listicle_or_blog(url: str, title: str) -> tuple[bool, str | None]:
+    """Detect SEO comparison articles, vendor blogs, and 'Top N / أفضل N' listicles
+    so marketing copy addressing readers as 'you / أنت' is never mistaken for a buyer."""
+    raw_url = (url or "").strip()
+    raw_title = (title or "").strip()
+    try:
+        parsed = urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+    except Exception:
+        host, path = "", ""
+
+    # Never reject genuine community/forum discussion hosts or forum thread URLs at Stage 1
+    if host in _FORUM_DISCUSSION_HOSTS or any(host.endswith("." + h) for h in _FORUM_DISCUSSION_HOSTS):
+        return False, None
+    if _FORUM_PATH_RE.search(path):
+        return False, None
+
+    if raw_url and _EDITORIAL_BLOG_URL_RE.search(raw_url):
+        return True, "Filtered out as editorial/SEO blog or comparison page (not a buyer request)"
+    if raw_title and _SEO_LISTICLE_TITLE_RE.search(raw_title):
+        return True, "Filtered out as SEO listicle/comparison article (not a buyer request)"
+    return False, None
+
 
 class LLMJudgeVerdict(BaseModel):
     """Strict schema validated on every LLM judge response.
@@ -635,9 +686,9 @@ def build_llm_judge_messages(
         f"- Keywords: {keywords_str}\n\n"
         "CLASSIFICATION RULES (precision-first; false positives are worse than needs_review):\n"
         "1. poster_role: choose ONE of:\n"
-        "   - 'asker': author is describing THEIR OWN current problem or asking for a tool/alternative/quote.\n"
-        "   - 'advice': author is giving tips, sharing a tutorial/guide/lesson, or general commentary.\n"
-        "   - 'vendor': author is promoting/launching their own product, service, or open-source repo (e.g. 'We just launched our new CRM, try it today!').\n"
+        "   - 'asker': a real person or team speaking in FIRST PERSON ('we need', 'I am looking for', 'عايزين', 'محتاجين', 'نبغى', 'نبحث') about THEIR OWN current problem or asking for a tool/alternative/quote.\n"
+        "   - 'advice': author is writing a blog post, comparison listicle ('Top 10 / Best 8 / أفضل 8 برامج / أشهر برامج / مقارنة أنظمة'), tutorial, guide, or marketing article addressing the reader in second person ('you / أنت'). Editorial articles are NEVER 'asker'.\n"
+        "   - 'vendor': author is promoting/launching their own product, service, comparison landing page ('X vs Y'), or open-source repo (e.g. 'We just launched our new CRM, try it today!').\n"
         "   - 'unclear': cannot determine whether author is a buyer.\n"
         "2. is_prospect: true ONLY if poster_role is 'asker' AND author could plausibly buy the target product now.\n"
         "3. need_is_current: true whenever the author expresses a present or ongoing need "
@@ -783,6 +834,8 @@ def regex_prefilter_candidate(
     *,
     text: str,
     src_type: str,
+    source_url: str = "",
+    source_title: str = "",
     is_bot_author: bool,
     is_very_stale: bool,
     recency_days: int | None,
@@ -798,9 +851,9 @@ def regex_prefilter_candidate(
     """Stage 1 generous regex pre-filter.
 
     Returns `(should_invoke_llm, early_status, early_reason, early_category)`.
-    Drops only obvious non-candidates (bots, tiny spam, directory listings, competitor
-    self-filings, generic AE job ads, stale items, or zero-cue off-topic chatter)
-    before sending candidates to the authoritative LLM judge.
+    Drops only obvious non-candidates (bots, tiny spam, editorial/SEO comparison blogs,
+    directory listings, competitor self-filings, generic AE job ads, stale items, or
+    zero-cue off-topic chatter) before sending candidates to the authoritative LLM judge.
     """
     if is_bot_author:
         return False, "rejected", "Filtered out as spam (automated bot author)", "spam"
@@ -813,6 +866,9 @@ def regex_prefilter_candidate(
         )
     if len(text.strip()) < 20:
         return False, "rejected", "Filtered out as spam (text too short)", "spam"
+    is_blog_or_listicle, editorial_reason = is_editorial_listicle_or_blog(source_url, source_title)
+    if is_blog_or_listicle:
+        return False, "rejected", editorial_reason, "educational"
     if src_type in ("openstreetmap", "common_crawl") and not any(
         i in detected_intents
         for i in ("switching_intent", "explicit_need", "recommendation_request", "pricing_comparison")
@@ -945,6 +1001,8 @@ def qualify_raw_signal(
     should_call_llm, early_status, early_reason, early_category = regex_prefilter_candidate(
         text=text,
         src_type=src_type,
+        source_url=raw_signal.source_url or "",
+        source_title=title,
         is_bot_author=is_bot_author,
         is_very_stale=is_very_stale,
         recency_days=recency_days,

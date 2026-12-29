@@ -369,3 +369,37 @@ def test_phase4_end_to_end_live_apis_thompson_searxng_full_page_and_dedup(tmp_pa
     finally:
         db.close()
         engine.dispose()
+
+
+def test_phase4_searxng_provider_sends_time_range_month_by_default(monkeypatch):
+    import httpx
+    from app.search.providers import SearXNGSearchProvider
+
+    captured_params: dict = {}
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"results": [{"title": "Need CRM", "url": "https://community.example.dev/t/1", "content": "hi"}]}
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None, headers=None):
+            captured_params.update(params or {})
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+    prov = SearXNGSearchProvider(base_url="http://127.0.0.1:8888")
+    res = asyncio.run(prov.search('"HubSpot alternative" "we need" -blog', max_results=5))
+    assert res.ok is True
+    assert captured_params.get("time_range") == "month"
+    assert captured_params.get("format") == "json"

@@ -65,12 +65,20 @@ class SearXNGSearchProvider(SearchProvider):
         self.timeout = timeout
         self.max_retries = max_retries
 
-    async def search(self, query: str, max_results: int = 10) -> SearchProviderResult:
+    async def search(
+        self,
+        query: str,
+        max_results: int = 10,
+        time_range: str | None = "month",
+    ) -> SearchProviderResult:
         s = get_settings()
         if not s.searxng_enabled or not self.base_url:
             return SearchProviderResult(provider_name=self.name, ok=False, error="SearXNG disabled")
 
         endpoint = f"{self.base_url}/search"
+        params: dict[str, str] = {"q": query, "format": "json", "safesearch": "0"}
+        if time_range in ("day", "week", "month", "year"):
+            params["time_range"] = time_range
         last_err: str | None = None
 
         for attempt in range(self.max_retries + 1):
@@ -78,7 +86,7 @@ class SearXNGSearchProvider(SearchProvider):
                 async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
                     resp = await client.get(
                         endpoint,
-                        params={"q": query, "format": "json", "safesearch": "0"},
+                        params=params,
                         headers={"User-Agent": s.user_agent, "Accept": "application/json"},
                     )
                 if resp.status_code == 200:

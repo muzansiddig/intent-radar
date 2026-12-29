@@ -54,12 +54,15 @@ class HackerNewsConnector(BaseSourceConnector):
         last_status: int | None = None
         last_error: str | None = None
         per_q = max(3, max_items // max(1, len(queries[:3])))
+        recency_days = int((extra_config or {}).get("recency_days", 60))
+        cutoff_ts = int(time.time()) - max(1, recency_days) * 86400
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             for query in queries[:3]:
                 url = (
                     f"https://hn.algolia.com/api/v1/search_by_date"
-                    f"?query={quote_plus(query)}&tags=(story,comment,ask_hn)&hitsPerPage={per_q}"
+                    f"?query={quote_plus(query)}&tags=(story,comment,ask_hn)"
+                    f"&numericFilters=created_at_i>{cutoff_ts}&hitsPerPage={per_q}"
                 )
                 try:
                     status, _, body = await read_bounded_response(
@@ -311,6 +314,8 @@ class StackExchangeConnector(BaseSourceConnector):
         seen_urls: set[str] = set()
         site = (extra_config or {}).get("stackexchange_site", "softwarerecs")
         per_q = max(3, max_items // max(1, len(queries[:2])))
+        recency_days = int((extra_config or {}).get("recency_days", 90))
+        fromdate = int(time.time()) - max(1, recency_days) * 86400
         last_status: int | None = None
         last_error: str | None = None
         quota_rem: str | None = None
@@ -319,7 +324,7 @@ class StackExchangeConnector(BaseSourceConnector):
             for query in queries[:2]:
                 url = (
                     f"https://api.stackexchange.com/2.3/search/advanced"
-                    f"?order=desc&sort=creation&q={quote_plus(query)}&site={quote_plus(site)}"
+                    f"?order=desc&sort=creation&fromdate={fromdate}&q={quote_plus(query)}&site={quote_plus(site)}"
                     f"&pagesize={per_q}&filter=withbody"
                 )
                 try:

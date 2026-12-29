@@ -40,37 +40,37 @@ def generate_product_queries(product: ProductProfile) -> list[tuple[str, str, st
 
     queries: list[tuple[str, str, str]] = []
 
-    # 1. Alternative / Switching queries (EN + MSA + Egyptian + Gulf + Sudanese)
+    # 1. Alternative / Switching queries (first-person buyer discussions, EN + MSA + EG + Gulf + SD)
     for comp in competitors[:4]:
-        queries.append((f"{comp} alternative", "alternative", "en"))
-        queries.append((f"switching from {comp} {primary_kw}", "alternative", "en"))
+        queries.append((f'"{comp} alternative" "looking for" OR "we need" -blog', "alternative", "en"))
+        queries.append((f'"switching from {comp}" {primary_kw} forum OR community', "alternative", "en"))
         ar_aliases = COMPETITOR_ARABIC_ALIASES.get(comp.lower(), [])
         ar_comp = ar_aliases[0] if ar_aliases else comp
-        queries.append((f"بديل لـ {ar_comp}", "alternative", "ar_msa"))
-        queries.append((f"عايزين بديل ل{ar_comp}", "alternative", "ar_eg"))
-        queries.append((f"نبغى بديل ل{ar_comp}", "alternative", "ar_gulf"))
-        queries.append((f"دايرين بديل ل{ar_comp}", "alternative", "ar_sd"))
+        queries.append((f'"بديل لـ {ar_comp}" "نبحث" OR "نحتاج" -أفضل -مقارنة', "alternative", "ar_msa"))
+        queries.append((f'"عايزين بديل" ل{ar_comp} OR {comp}', "alternative", "ar_eg"))
+        queries.append((f'"نبغى بديل" ل{ar_comp} OR {comp}', "alternative", "ar_gulf"))
+        queries.append((f'"دايرين بديل" ل{ar_comp} OR {comp}', "alternative", "ar_sd"))
 
-    # 2. Problem / Complaint queries
+    # 2. Problem / Complaint queries (first-person pain points, not SEO reviews)
     for comp in competitors[:2]:
-        queries.append((f"{comp} too expensive OR slow", "complaint", "en"))
+        queries.append((f'"{comp}" ("too expensive" OR "frustrated with") "our team" -blog', "complaint", "en"))
         ar_aliases = COMPETITOR_ARABIC_ALIASES.get(comp.lower(), [])
         ar_comp = ar_aliases[0] if ar_aliases else comp
-        queries.append((f"مشكلة {ar_comp} غالي", "complaint", "ar_eg"))
-    queries.append((f"struggling with {primary_kw} spreadsheets", "complaint", "en"))
-    queries.append((f"نعاني من مشكلة في {category}", "complaint", "ar_msa"))
+        queries.append((f'مشكلة {ar_comp} "غالي علينا" OR "عايزين نغير"', "complaint", "ar_eg"))
+    queries.append((f'"struggling with" {primary_kw} spreadsheets "looking for" -blog', "complaint", "en"))
+    queries.append((f'"نعاني من مشكلة" {category} "نبحث عن حل"', "complaint", "ar_msa"))
 
-    # 3. Recommendation queries (EN + MSA + Egyptian + Gulf + Sudanese)
-    queries.append((f"recommend {primary_kw} for small team", "recommendation", "en"))
-    queries.append((f"best {category} software for B2B", "recommendation", "en"))
-    queries.append((f"ترشيح أفضل برنامج {category}", "recommendation", "ar_msa"))
-    queries.append((f"محتاجين ترشيح برنامج {category}", "recommendation", "ar_eg"))
-    queries.append((f"أحد يرشح لنا نظام {category}", "recommendation", "ar_gulf"))
-    queries.append((f"دايرين زول يرشح لينا برنامج {category}", "recommendation", "ar_sd"))
+    # 3. Recommendation queries (peer forums & communities, excluding blog listicles)
+    queries.append((f'"can anyone recommend" {primary_kw} "for our team" -blog', "recommendation", "en"))
+    queries.append((f'"looking for a" {category} "small team" OR "sales team" forum OR community -blog', "recommendation", "en"))
+    queries.append((f'"نبحث عن ترشيح" برنامج {category} -أفضل -مقارنة', "recommendation", "ar_msa"))
+    queries.append((f'"محتاجين ترشيح" برنامج {category}', "recommendation", "ar_eg"))
+    queries.append((f'"أحد يرشح لنا" نظام {category}', "recommendation", "ar_gulf"))
+    queries.append((f'"دايرين زول يرشح لينا" برنامج {category}', "recommendation", "ar_sd"))
 
     # 4. Tender / RFP / Procurement queries
-    queries.append((f"{primary_kw} RFP OR request for proposal", "tender", "en"))
-    queries.append((f"مناقصة نظام {category} OR طلب عرض سعر", "tender", "ar_msa"))
+    queries.append((f'{primary_kw} ("request for proposal" OR "RFP" OR "tender")', "tender", "en"))
+    queries.append((f'"مناقصة" نظام {category} OR "طلب عرض سعر"', "tender", "ar_msa"))
 
     # Deduplicate preserving order
     seen: set[str] = set()

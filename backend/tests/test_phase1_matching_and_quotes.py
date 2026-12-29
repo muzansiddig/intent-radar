@@ -175,3 +175,75 @@ def test_qualification_prefers_clean_text_over_raw_html():
     assert assess["evidence_verified"] is True
     assert "<nav>" not in assess["evidence_quote"]
     assert "HubSpot alternative" in assess["evidence_quote"]
+
+
+def test_editorial_seo_blog_listicles_rejected_while_forums_pass():
+    product = _make_product()
+
+    # Real-world False Positive #98 (Arabic vendor comparison blog)
+    fp98 = RawSignal(
+        id=98,
+        run_id=1,
+        product_id=1,
+        source_type="searxng",
+        source_url="https://blog.salesflare.com/ar/best-b2b-crm",
+        source_title="أفضل 8 برامج CRM للشركات B2B + مقارنة الميزات [2026]",
+        raw_text="أنت ضمن فريق مبيعات B2B صغير أو متوسط وتكره الأعمال الإدارية في CRM",
+        published_at=None,
+        engagement_count=0,
+        content_hash="fp98",
+    )
+    a98 = qualify_raw_signal(fp98, product)
+    assert a98["verification_status"] == "rejected"
+    assert a98["extraction_method"] == "regex_prefilter"
+    assert a98["content_category"] == "educational"
+
+    # Real-world False Positive #99 (Arabic real-estate CRM blog listicle)
+    fp99 = RawSignal(
+        id=99,
+        run_id=1,
+        product_id=1,
+        source_type="searxng",
+        source_url="https://vilartech.com/ar/blog/top-real-estate-crm-egypt/",
+        source_title="أشهر برامج CRM العقارية في مصر ٢٠٢٦: مقارنة ١٠ أنظمة بالأسعار",
+        raw_text="اختيار نظام CRM عقارات من أهم القرارات لأي وكيل أو وسيط أو مطوّر في مصر.",
+        published_at=None,
+        engagement_count=0,
+        content_hash="fp99",
+    )
+    a99 = qualify_raw_signal(fp99, product)
+    assert a99["verification_status"] == "rejected"
+    assert a99["extraction_method"] == "regex_prefilter"
+
+    # English SEO listicle blog MUST also be rejected at Stage 1
+    fp_en = RawSignal(
+        id=104,
+        run_id=1,
+        product_id=1,
+        source_type="searxng",
+        source_url="https://zapier.com/blog/hubspot-alternatives/",
+        source_title="The 8 Best HubSpot Alternatives in 2026",
+        raw_text="Looking for a HubSpot alternative? We compared 8 CRM tools for your sales team.",
+        published_at=None,
+        engagement_count=0,
+        content_hash="fp_en",
+    )
+    a_en = qualify_raw_signal(fp_en, product)
+    assert a_en["verification_status"] == "rejected"
+    assert a_en["extraction_method"] == "regex_prefilter"
+
+    # Genuine buyer on a forum/community thread MUST still pass to Stage 2 & verify!
+    buyer_forum = RawSignal(
+        id=105,
+        run_id=1,
+        product_id=1,
+        source_type="searxng",
+        source_url="https://community.founders.example/t/zoho-alternative",
+        source_title="عايزين بديل لزوهو عشان غالي علينا",
+        raw_text="عايزين بديل لزوهو عشان غالي علينا وفريقنا 25 موظف ومحتاجين CRM أسهل.",
+        published_at=datetime.now(timezone.utc) - timedelta(days=1),
+        engagement_count=3,
+        content_hash="buyer_forum_1",
+    )
+    a_buyer = qualify_raw_signal(buyer_forum, product)
+    assert a_buyer["verification_status"] == "verified"
