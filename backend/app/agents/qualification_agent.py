@@ -886,7 +886,7 @@ def qualify_raw_signal(
                quote verification -> status is 'needs_review' (NEVER auto-promoted to 'verified').
     """
     title = (raw_signal.source_title or "").strip()
-    body = (raw_signal.raw_text or "").strip()
+    body = ((raw_signal.clean_text or "").strip() or (raw_signal.raw_text or "").strip())
     text = f"{title}\n{body}".strip() if title else body
     norm_text = _normalize_for_match(text)
 

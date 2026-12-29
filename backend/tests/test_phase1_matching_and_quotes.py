@@ -153,3 +153,25 @@ def test_benchmark_100_default_evaluates_all_100():
 
     req_explicit = DiscoveryRunRequest(product_id=1, mode="benchmark_100", max_pages=5)
     assert req_explicit.max_pages == 5
+
+
+def test_qualification_prefers_clean_text_over_raw_html():
+    product = _make_product()
+    raw_html_signal = RawSignal(
+        id=103,
+        run_id=1,
+        product_id=1,
+        source_type="web_crawl",
+        source_url="https://acme-forum.example/thread/99",
+        source_title="Need HubSpot alternative",
+        raw_text="<html><body><nav>Home Pricing</nav><p>We need a HubSpot alternative for 30 users this quarter.</p></body></html>",
+        clean_text="We need a HubSpot alternative for 30 users this quarter.",
+        published_at=datetime.now(timezone.utc) - timedelta(days=1),
+        engagement_count=0,
+        content_hash="clean_html_1",
+    )
+    assess = qualify_raw_signal(raw_html_signal, product)
+    assert assess["verification_status"] == "verified"
+    assert assess["evidence_verified"] is True
+    assert "<nav>" not in assess["evidence_quote"]
+    assert "HubSpot alternative" in assess["evidence_quote"]
