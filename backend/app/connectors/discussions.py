@@ -99,9 +99,11 @@ class HackerNewsConnector(BaseSourceConnector):
                         docs.append(
                             CandidateDocument(
                                 source_type="hackernews",
+                                source_id=f"hn:{obj_id}" if obj_id else None,
                                 source_url=src_url,
                                 source_title=title[:450],
                                 raw_text=combined[:5000],
+                                clean_text=combined[:5000],
                                 author_hint=hit.get("author"),
                                 published_at=created,
                                 crawler_engine="connector_hackernews",
@@ -356,12 +358,15 @@ class StackExchangeConnector(BaseSourceConnector):
                             else None
                         )
                         owner = (item.get("owner") or {}).get("display_name")
+                        q_id = item.get("question_id")
                         docs.append(
                             CandidateDocument(
                                 source_type="stackexchange",
+                                source_id=f"se:{q_id}" if q_id is not None else None,
                                 source_url=link,
                                 source_title=title[:450],
                                 raw_text=combined[:5000],
+                                clean_text=combined[:5000],
                                 author_hint=owner,
                                 published_at=pub_date,
                                 crawler_engine="connector_stackexchange",
@@ -459,12 +464,15 @@ class GitHubIssuesConnector(BaseSourceConnector):
                             continue
                         seen_urls.add(html_url)
                         created = (item.get("created_at") or "")[:10] or None
+                        gh_id = item.get("id")
                         docs.append(
                             CandidateDocument(
                                 source_type="github",
+                                source_id=f"gh:{gh_id}" if gh_id is not None else None,
                                 source_url=html_url,
                                 source_title=title[:450],
                                 raw_text=combined[:5000],
+                                clean_text=combined[:5000],
                                 author_hint=user,
                                 published_at=created,
                                 crawler_engine="connector_github",

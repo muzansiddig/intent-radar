@@ -234,6 +234,31 @@ export function SearchWorkerPanel({
           </h3>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {/* SearXNG Local Web Search Provider (Full-Page Trafilatura/Crawl4AI) */}
+            <label
+              className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border text-xs cursor-pointer ${
+                selectedSources.includes('searxng')
+                  ? 'border-cyan-500/50 bg-cyan-500/10 text-white'
+                  : 'border-slate-800 bg-slate-950/50 text-slate-300'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <input
+                  type="checkbox"
+                  checked={selectedSources.includes('searxng')}
+                  onChange={(e) =>
+                    setSelectedSources((prev) =>
+                      e.target.checked ? [...prev, 'searxng'] : prev.filter((s) => s !== 'searxng'),
+                    )
+                  }
+                  className="accent-cyan-500"
+                />
+                <span className="truncate">بحث الويب (SearXNG + جلب كامل)</span>
+              </div>
+              <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300">
+                WORKER
+              </span>
+            </label>
             {connectors.map((c) => {
               const enabled = c.enabled !== false && c.runtime_status !== 'DISABLED'
               const checked = enabled && selectedSources.includes(c.id)

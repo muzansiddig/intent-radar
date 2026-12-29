@@ -62,6 +62,8 @@ SOURCE_TYPE_STRENGTH_MAP: dict[str, str] = {
     "openstreetmap": "weak",
     "directory": "weak",
     "web_crawl": "strong",
+    "searxng": "strong",
+    "official_web_search": "strong",
 }
 
 

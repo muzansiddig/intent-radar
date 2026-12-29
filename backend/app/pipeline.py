@@ -44,6 +44,12 @@ from app.scoring.entity_resolution import (
 )
 from app.scoring.ml_propensity import load_active_predictor
 from app.scoring.scoring_engine import score_buyer
+from app.search.query_learner import (
+    record_query_execution_progress,
+    record_suggested_domain,
+    select_queries_thompson_sampling,
+    sync_product_queries,
+)
 
 
 def _normalize_dedup_url(url: str) -> str:
@@ -81,6 +87,25 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
     db.commit()
     db.refresh(run)
 
+    # Select learned queries via Thompson Sampling (~20% exploration) for live autonomous discovery
+    selected_queries_payload: list[dict[str, Any]] = []
+    if req.mode == "live_apis":
+        sync_product_queries(db, product)
+        chosen = select_queries_thompson_sampling(
+            db,
+            product.id,
+            k=min(8, max(3, req.max_pages // 2)),
+        )
+        selected_queries_payload = [
+            {
+                "id": q.id,
+                "query_text": q.query_text,
+                "query_type": q.query_type,
+                "language": q.language,
+            }
+            for q in chosen
+        ]
+
     # 1. Invoke the separated LangGraph Research Agent (emits Raw Signals ONLY)
     initial_state: ResearchAgentState = {
         "product_profile": {
@@ -99,6 +124,7 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
         "seed_urls": req.urls,
         "manual_signals": [m.model_dump() for m in req.manual_signals],
         "use_browser_fallback": req.use_browser_fallback,
+        "selected_queries": selected_queries_payload,
         "max_pages": req.max_pages,
         "max_cost_usd": req.max_cost_usd,
         "max_attempts": req.max_attempts,
@@ -129,6 +155,11 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
     dedup_merges = 0
     enriched_count = 0
     skipped_duplicate_raw = 0
+    query_accepted_delta: dict[int, int] = {}
+    query_pages_from_agent: dict[int, int] = {
+        int(k): int(v) for k, v in (agent_result.get("query_pages_delta") or {}).items()
+    }
+    suggested_domain_candidates: list[tuple[str, bool]] = []
 
     tp = fp = tn = fn = 0
     has_ground_truth = False
@@ -243,14 +274,22 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
 
         if assessment.verification_status == "rejected":
             rejected_count += 1
+            if raw_signal.source_type in ("searxng", "official_web_search", "web_crawl"):
+                suggested_domain_candidates.append((raw_signal.source_url, False))
             continue
         if assessment.verification_status in ("revisit", "needs_review"):
             revisit_count += 1
+            if raw_signal.source_type in ("searxng", "official_web_search", "web_crawl"):
+                suggested_domain_candidates.append((raw_signal.source_url, False))
             continue
 
         verified_count += 1
         raw_signal.stage = "lead"
         raw_signal.stage_rejection_reason = None
+        if raw_signal.query_id is not None:
+            query_accepted_delta[raw_signal.query_id] = query_accepted_delta.get(raw_signal.query_id, 0) + 1
+        if raw_signal.source_type in ("searxng", "official_web_search", "web_crawl"):
+            suggested_domain_candidates.append((raw_signal.source_url, True))
 
         # 3. Entity Resolution & Deduplication across sources
         matched_lead = find_matching_lead(
@@ -416,4 +455,22 @@ def execute_discovery_pipeline(db: Session, req: DiscoveryRunRequest) -> Discove
 
     db.commit()
     db.refresh(run)
+
+    # Advance SearchQuery checkpoints & counters ONLY after DB commit succeeded!
+    if req.mode == "live_apis" and (query_pages_from_agent or query_accepted_delta):
+        all_qids = set(query_pages_from_agent.keys()) | set(query_accepted_delta.keys())
+        for qid in all_qids:
+            record_query_execution_progress(
+                db,
+                qid,
+                pages_delta=query_pages_from_agent.get(qid, 0),
+                accepted_delta=query_accepted_delta.get(qid, 0),
+                checkpoint_cursor=f"run:{run.id}",
+                commit_succeeded=True,
+            )
+
+    # Record useful new external web domains as suggestions for user review
+    for dom_url, was_accepted in suggested_domain_candidates:
+        record_suggested_domain(db, product.id, dom_url, accepted=was_accepted)
+
     return run

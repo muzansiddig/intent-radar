@@ -263,3 +263,109 @@ def test_phase4_thompson_sampling_autopause_checkpoint_and_zero_duplicates_acros
     finally:
         db.close()
         engine.dispose()
+
+
+def test_phase4_end_to_end_live_apis_thompson_searxng_full_page_and_dedup(tmp_path: Path, monkeypatch):
+    """End-to-end integration: execute_discovery_pipeline(mode='live_apis', sources=['searxng'])
+    selects queries via Thompson Sampling, skips blocked domains, fetches FULL PAGE via
+    crawl_single_url (not snippets), stores raw_text + clean_text separately, advances
+    checkpoint after commit, records suggested_domains, and deduplicates 100% on run #2."""
+    import app.agents.research_agent as ra
+
+    engine, db, prod = _isolated_db(tmp_path)
+    try:
+        crawled_urls: list[str] = []
+
+        async def _fake_chain_search(self, query: str, max_results: int = 10):
+            return (
+                [
+                    SearchHit(
+                        title="Blocked LinkedIn post",
+                        url="https://www.linkedin.com/posts/someone-crm-1",
+                        snippet="short snippet",
+                        source="searxng",
+                        source_id="sx:blocked",
+                    ),
+                    SearchHit(
+                        title="Need HubSpot alternative",
+                        url="https://community.saas-buyers.dev/t/crm-switch-101",
+                        snippet="tiny snippet only",
+                        source="searxng",
+                        source_id="sx:valid101",
+                        published_at="2026-12-28",
+                    ),
+                ],
+                [{"provider": "searxng", "ok": True, "hits": 2, "error": None}],
+            )
+
+        async def _fake_crawl_single_url(url: str, use_browser_fallback: bool = True):
+            crawled_urls.append(url)
+            return CandidateDocument(
+                source_type="web_crawl",
+                source_url=url,
+                source_title="Need HubSpot alternative",
+                raw_text="<html><body><p>VP of Sales at Atlas Freight. We need a HubSpot alternative for 30 users this quarter.</p></body></html>",
+                clean_text="VP of Sales at Atlas Freight. We need a HubSpot alternative for 30 users this quarter.",
+                published_at="2026-12-28",
+                crawler_engine="trafilatura",
+                engagement_count=0,
+            )
+
+        monkeypatch.setattr(ra.SearchProviderChain, "search", _fake_chain_search)
+        monkeypatch.setattr(ra, "crawl_single_url", _fake_crawl_single_url)
+
+        run1 = discovery.trigger_discovery_run(
+            DiscoveryRunRequest(
+                product_id=prod.id,
+                mode="live_apis",
+                sources=["searxng"],
+                max_pages=6,
+            ),
+            db=db,
+        )
+        # Blocked LinkedIn URL MUST never be passed to crawl_single_url
+        assert all("linkedin.com" not in u for u in crawled_urls)
+        assert "https://community.saas-buyers.dev/t/crm-switch-101" in crawled_urls
+
+        assert run1.raw_signals_found == 1
+        assert run1.verified_signals == 1
+
+        raw = db.execute(select(RawSignal).where(RawSignal.run_id == run1.id)).scalar_one()
+        assert raw.query_id is not None
+        assert "<html>" in raw.raw_text
+        assert raw.clean_text and "<html>" not in raw.clean_text
+        assert raw.stage == "lead"
+
+        # Checkpoint advanced ONLY after commit
+        used_q = db.get(SearchQuery, raw.query_id)
+        assert used_q is not None
+        assert used_q.pages_fetched >= 1
+        assert used_q.accepted_leads >= 1
+        assert used_q.checkpoint_cursor == f"run:{run1.id}"
+
+        # New external domain was recorded as suggested for user review
+        dom = db.execute(
+            select(SuggestedDomain).where(
+                SuggestedDomain.product_id == prod.id,
+                SuggestedDomain.domain == "community.saas-buyers.dev",
+            )
+        ).scalar_one_or_none()
+        assert dom is not None
+        assert dom.status == "suggested"
+        assert dom.accepted_count == 1
+
+        # Second run against same search hits -> ZERO duplicates stored!
+        run2 = discovery.trigger_discovery_run(
+            DiscoveryRunRequest(
+                product_id=prod.id,
+                mode="live_apis",
+                sources=["searxng"],
+                max_pages=6,
+            ),
+            db=db,
+        )
+        assert run2.raw_signals_found == 0
+        assert run2.verified_signals == 0
+    finally:
+        db.close()
+        engine.dispose()

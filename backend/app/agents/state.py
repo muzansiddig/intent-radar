@@ -44,7 +44,9 @@ class ResearchAgentState(TypedDict, total=False):
     stop_reason: str | None
 
     # Intermediate & output state
+    selected_queries: list[dict[str, Any]]
     planned_queries: list[str]
     fetched_documents: list[CandidateDocument]
     raw_signals_to_emit: list[CandidateDocument]
+    query_pages_delta: dict[int, int]
     trace: list[dict[str, Any]]

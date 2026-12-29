@@ -14,10 +14,11 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
-from app.agents.crawlers import crawl_single_url, run_async
+from app.agents.crawlers import crawl_single_url, is_domain_blocked, run_async
 from app.agents.state import CandidateDocument, ResearchAgentState
 from app.benchmark.dataset_100 import get_benchmark_100_signals
 from app.connectors.registry import SOURCE_REGISTRY, get_connector, is_connector_enabled
+from app.search.providers import SearchProviderChain
 
 # Transparent per-operation estimated cost (USD) for budget guardrail governance
 COST_PER_API_QUERY = 0.002
@@ -46,15 +47,19 @@ def plan_queries_node(state: ResearchAgentState) -> dict[str, Any]:
     name = profile.get("name", "")
 
     queries: list[str] = []
+    selected_queries = state.get("selected_queries") or []
     if mode == "live_apis":
-        # High-intent query templates rather than generic topic queries
-        for comp in competitors[:3]:
-            queries.append(f"{comp} alternative")
-        for kw in keywords[:3]:
-            queries.append(kw)
-        if not queries and name:
-            queries.append(f"looking for {name} alternative")
-        queries = queries[:5]
+        if selected_queries:
+            queries = [str(q["query_text"]).strip() for q in selected_queries if q.get("query_text")]
+        else:
+            # High-intent query templates fallback when called outside DB-backed pipeline
+            for comp in competitors[:3]:
+                queries.append(f"{comp} alternative")
+            for kw in keywords[:3]:
+                queries.append(kw)
+            if not queries and name:
+                queries.append(f"looking for {name} alternative")
+            queries = queries[:5]
     elif mode == "crawl_urls":
         queries = [f"crawl:{u}" for u in state.get("seed_urls", [])]
     elif mode == "manual_batch":
@@ -174,13 +179,83 @@ def collect_candidates_node(state: ResearchAgentState) -> dict[str, Any]:
 
     elif mode == "live_apis":
         queries = state.get("planned_queries", [])
+        selected_queries = state.get("selected_queries") or []
+        query_id_by_text = {
+            str(q["query_text"]).strip(): int(q["id"])
+            for q in selected_queries
+            if q.get("query_text") and q.get("id") is not None
+        }
+        query_pages_delta: dict[int, int] = {}
         connector_cfg = state.get("connector_config") or {}
         profile = state.get("product_profile") or {}
+        use_browser = bool(state.get("use_browser_fallback", True))
         per_source_limit = max(4, max_pages // max(1, len(sources)))
         connector_counts: dict[str, int] = {}
         connector_statuses: list[dict[str, Any]] = []
 
+        # 1. Optional Web Search Provider Chain (SearXNG primary + official API fallback) -> FULL-PAGE fetch!
+        run_web_search = (
+            "searxng" in sources
+            or "web_search" in sources
+            or bool(connector_cfg.get("enable_web_search"))
+        )
+        if run_web_search and not budget_exhausted:
+            chain = SearchProviderChain()
+            ws_added = 0
+            ws_errors: list[str] = []
+            ws_ok = False
+            per_q_hits = max(2, min(5, per_source_limit // max(1, min(len(queries), 3))))
+            for q_text in queries[:3]:
+                if not _can_continue(COST_PER_API_QUERY):
+                    break
+                attempts += 1
+                cost += COST_PER_API_QUERY
+                q_id = query_id_by_text.get(q_text)
+                hits, prov_trace = run_async(chain.search(q_text, max_results=per_q_hits))
+                for pt in prov_trace:
+                    if pt.get("ok"):
+                        ws_ok = True
+                    elif pt.get("error"):
+                        ws_errors.append(f"{pt.get('provider')}: {pt.get('error')}")
+                for hit in hits:
+                    if is_domain_blocked(hit.url):
+                        continue
+                    if not _can_continue(COST_PER_WEB_CRAWL):
+                        break
+                    # ALWAYS fetch the full page (Trafilatura -> Crawl4AI on JS); NEVER judge from snippets!
+                    full_doc = run_async(crawl_single_url(hit.url, use_browser_fallback=use_browser))
+                    pages_scanned += 1
+                    cost += COST_PER_WEB_CRAWL
+                    if q_id is not None:
+                        query_pages_delta[q_id] = query_pages_delta.get(q_id, 0) + 1
+                    if not full_doc:
+                        continue
+                    full_doc["source_type"] = hit.source
+                    full_doc["source_id"] = hit.source_id
+                    if not full_doc.get("source_title") and hit.title:
+                        full_doc["source_title"] = hit.title[:450]
+                    if hit.published_at and not full_doc.get("published_at"):
+                        full_doc["published_at"] = hit.published_at
+                    if q_id is not None:
+                        full_doc["query_id"] = q_id
+                    docs.append(full_doc)
+                    ws_added += 1
+                if budget_exhausted:
+                    break
+            connector_counts["searxng"] = ws_added
+            connector_statuses.append(
+                {
+                    "source_id": "searxng",
+                    "status": "LIVE_VERIFIED" if ws_ok else "FAILED",
+                    "raw_count": ws_added,
+                    "error": "; ".join(ws_errors[:3]) if (ws_errors and not ws_ok) else None,
+                }
+            )
+
+        # 2. Official API Connectors (Hacker News, GitHub, Stack Exchange; others explicitly DISABLED)
         for src_id in sources:
+            if src_id in ("searxng", "web_search"):
+                continue
             if src_id in SOURCE_REGISTRY and not is_connector_enabled(src_id):
                 connector_statuses.append(
                     {
@@ -198,11 +273,14 @@ def collect_candidates_node(state: ResearchAgentState) -> dict[str, Any]:
                 continue
             if not _can_continue(COST_PER_API_QUERY):
                 break
+            # Prefer English / non-empty queries for EN-heavy tech APIs while keeping query_id attribution
+            api_queries = [q for q in queries if q.isascii()][:3] or queries[:3]
             attempts += 1
             cost += COST_PER_API_QUERY
+            primary_qid = query_id_by_text.get(api_queries[0]) if api_queries else None
             c_res = run_async(
                 connector.fetch_with_status(
-                    queries=queries,
+                    queries=api_queries,
                     product_profile=profile,
                     max_items=per_source_limit,
                     extra_config=connector_cfg,
@@ -215,7 +293,12 @@ def collect_candidates_node(state: ResearchAgentState) -> dict[str, Any]:
                     budget_exhausted = True
                     stop_reason = f"Reached max_pages limit ({max_pages})"
                     break
+                if d.get("query_id") is None and primary_qid is not None:
+                    d["query_id"] = primary_qid
                 pages_scanned += 1
+                if d.get("query_id") is not None:
+                    qid_val = int(d["query_id"])
+                    query_pages_delta[qid_val] = query_pages_delta.get(qid_val, 0) + 1
                 docs.append(d)
                 added_here += 1
             connector_counts[src_id] = added_here
@@ -251,6 +334,7 @@ def collect_candidates_node(state: ResearchAgentState) -> dict[str, Any]:
         "attempts_used": attempts,
         "budget_exhausted": budget_exhausted,
         "stop_reason": stop_reason,
+        "query_pages_delta": query_pages_delta if mode == "live_apis" else {},
         "trace": trace,
     }
 
@@ -270,7 +354,7 @@ def prefilter_worth_reading_node(state: ResearchAgentState) -> dict[str, Any]:
 
     for doc in docs:
         url = (doc.get("source_url") or "").strip()
-        text = (doc.get("raw_text") or "").strip()
+        text = ((doc.get("clean_text") or "").strip() or (doc.get("raw_text") or "").strip())
         if not url or len(text) < 20:
             dropped += 1
             continue
