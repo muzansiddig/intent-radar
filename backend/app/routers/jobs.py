@@ -17,6 +17,7 @@ from app.database import get_db
 from app.models import (
     BackgroundJob,
     CostLedger,
+    LeadSignalLink,
     ProductProfile,
     QualifiedLead,
     RawSignal,
@@ -179,25 +180,70 @@ def list_product_queries(product_id: int, db: Session = Depends(get_db)):
     if not prod:
         raise HTTPException(status_code=404, detail="ProductProfile not found")
     rows = sync_product_queries(db, prod)
-    return [
-        {
-            "id": q.id,
-            "product_id": q.product_id,
-            "query_text": q.query_text,
-            "query_type": q.query_type,
-            "language": q.language,
-            "alpha_correct": q.alpha_correct,
-            "beta_wrong": q.beta_wrong,
-            "pages_fetched": q.pages_fetched,
-            "accepted_leads": q.accepted_leads,
-            "pages_since_last_accept": q.pages_since_last_accept,
-            "is_paused": q.is_paused,
-            "pause_reason": q.pause_reason,
-            "checkpoint_cursor": q.checkpoint_cursor,
-            "last_run_at": q.last_run_at.isoformat() if q.last_run_at else None,
-        }
-        for q in rows
-    ]
+
+    # Aggregate real accepted/rejected/cost counts per query_id from persisted signals & leads
+    q_ids = [q.id for q in rows]
+    rejected_by_q: dict[int, int] = {}
+    review_by_q: dict[int, int] = {}
+    cost_by_q: dict[int, float] = {}
+    if q_ids:
+        sig_rows = db.execute(
+            select(RawSignal.query_id, SignalAssessment.id, SignalAssessment.verification_status)
+            .join(SignalAssessment, SignalAssessment.raw_signal_id == RawSignal.id)
+            .where(RawSignal.query_id.in_(q_ids))
+        ).all()
+        assess_to_q: dict[int, int] = {}
+        for qid, aid, vstatus in sig_rows:
+            if qid is None:
+                continue
+            assess_to_q[aid] = qid
+            if vstatus == "rejected":
+                rejected_by_q[qid] = rejected_by_q.get(qid, 0) + 1
+            elif vstatus in ("needs_review", "revisit"):
+                review_by_q[qid] = review_by_q.get(qid, 0) + 1
+
+        if assess_to_q:
+            link_rows = db.execute(
+                select(LeadSignalLink.assessment_id, QualifiedLead.id, QualifiedLead.estimated_cost_usd)
+                .join(QualifiedLead, QualifiedLead.id == LeadSignalLink.lead_id)
+                .where(LeadSignalLink.assessment_id.in_(list(assess_to_q.keys())))
+            ).all()
+            seen_q_lead: set[tuple[int, int]] = set()
+            for aid, lid, lcost in link_rows:
+                qid = assess_to_q.get(aid)
+                if qid is None or (qid, lid) in seen_q_lead:
+                    continue
+                seen_q_lead.add((qid, lid))
+                cost_by_q[qid] = round(cost_by_q.get(qid, 0.0) + float(lcost or 0.0), 4)
+
+    out = []
+    for q in rows:
+        q_cost = round(cost_by_q.get(q.id, 0.0), 4)
+        correct = int(q.alpha_correct or 0)
+        cost_per_correct = round(q_cost / correct, 4) if correct > 0 else None
+        out.append(
+            {
+                "id": q.id,
+                "product_id": q.product_id,
+                "query_text": q.query_text,
+                "query_type": q.query_type,
+                "language": q.language,
+                "alpha_correct": correct,
+                "beta_wrong": int(q.beta_wrong or 0),
+                "pages_fetched": int(q.pages_fetched or 0),
+                "accepted_leads": int(q.accepted_leads or 0),
+                "rejected_signals": int(rejected_by_q.get(q.id, 0)),
+                "needs_review_signals": int(review_by_q.get(q.id, 0)),
+                "estimated_cost_usd": q_cost,
+                "cost_per_correct_lead": cost_per_correct,
+                "pages_since_last_accept": int(q.pages_since_last_accept or 0),
+                "is_paused": q.is_paused,
+                "pause_reason": q.pause_reason,
+                "checkpoint_cursor": q.checkpoint_cursor,
+                "last_run_at": q.last_run_at.isoformat() if q.last_run_at else None,
+            }
+        )
+    return out
 
 
 @router.get("/needs-review")

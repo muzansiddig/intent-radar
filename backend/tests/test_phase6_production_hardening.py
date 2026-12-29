@@ -152,6 +152,19 @@ def test_phase6_full_single_user_journey_and_health_endpoint(tmp_path: Path, mon
             rows = list(csv.DictReader(io.StringIO(rep_csv.text)))
             assert len(rows) == 1
             assert rows[0]["entity"].startswith("'=SUM(A1)")  # CSV formula injection neutralized!
+
+            # 6. Performance metrics per source & per query (accepted, rejected, errors, cost/correct)
+            src_perf = client.get(f"/api/analytics/sources?product_id={pid}").json()
+            hn_row = next(r for r in src_perf["sources"] if r["source_type"] == "hackernews")
+            assert hn_row["verified_signals"] == 1
+            assert hn_row["rejected_signals"] == 1
+            assert hn_row["error_count"] == 0
+            assert hn_row["sales_opportunities"] == 1
+            assert hn_row["cost_per_correct_lead"] is not None
+
+            q_perf = client.get(f"/api/queries?product_id={pid}").json()
+            assert "rejected_signals" in q_perf[0]
+            assert "cost_per_correct_lead" in q_perf[0]
     finally:
         app_main.app.dependency_overrides.pop(get_db, None)
         test_engine.dispose()

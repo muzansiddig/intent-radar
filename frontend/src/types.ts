@@ -215,6 +215,11 @@ export interface SourceQualityRow {
   strength_label_ar: string
   raw_signals: number
   verified_signals: number
+  rejected_signals?: number
+  needs_review_signals?: number
+  error_count?: number
+  estimated_cost_usd?: number
+  cost_per_correct_lead?: number | null
   valid_url_pct: number
   classification_pct: number
   deduplication_pct: number

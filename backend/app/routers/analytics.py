@@ -180,12 +180,29 @@ def source_quality_scorecard(
     are never distorted by synthetic fixtures.
     """
     raw_q = select(RawSignal)
+    run_q = select(DiscoveryRun)
     if not include_benchmark:
         raw_q = raw_q.where(RawSignal.crawler_engine != "benchmark_suite")
+        run_q = run_q.where(DiscoveryRun.mode != "benchmark_100")
     if product_id is not None:
         raw_q = raw_q.where(RawSignal.product_id == product_id)
+        run_q = run_q.where(DiscoveryRun.product_id == product_id)
     raws = db.execute(raw_q).scalars().all()
-    if not raws:
+    runs = db.execute(run_q).scalars().all()
+
+    # Count per-source connector errors from real DiscoveryRun traces
+    source_errors: dict[str, int] = defaultdict(int)
+    for run in runs:
+        for ev in (run.agent_trace or []):
+            statuses = (ev.get("meta") or {}).get("connector_statuses") or []
+            for st in statuses:
+                sid = str(st.get("source_id") or "").lower()
+                if not sid:
+                    continue
+                if st.get("status") in ("FAILED", "RATE_LIMITED", "AUTH_REQUIRED") or st.get("error"):
+                    source_errors[sid] += 1
+
+    if not raws and not source_errors:
         return {
             "targets": {
                 "valid_url_pct": 98.0,
@@ -198,9 +215,13 @@ def source_quality_scorecard(
         }
 
     raw_ids = [r.id for r in raws]
-    assessments = db.execute(
-        select(SignalAssessment).where(SignalAssessment.raw_signal_id.in_(raw_ids))
-    ).scalars().all()
+    assessments = (
+        db.execute(
+            select(SignalAssessment).where(SignalAssessment.raw_signal_id.in_(raw_ids))
+        ).scalars().all()
+        if raw_ids
+        else []
+    )
     assess_by_raw = {a.raw_signal_id: a for a in assessments}
 
     links = db.execute(select(LeadSignalLink)).scalars().all()
@@ -218,6 +239,8 @@ def source_quality_scorecard(
     grouped: dict[str, list[RawSignal]] = defaultdict(list)
     for r in raws:
         grouped[(r.source_type or "unknown").lower()].append(r)
+    for err_src in source_errors:
+        grouped.setdefault(err_src, [])
 
     rows = []
     for src, items in grouped.items():
@@ -228,9 +251,13 @@ def source_quality_scorecard(
 
         verified_evidence = 0
         verified_buyers = 0
+        rejected_buyers = 0
+        needs_review_buyers = 0
         high_or_verify_leads: set[int] = set()
         sales_opportunities: set[int] = set()
         purchased_leads: set[int] = set()
+        seen_leads_for_cost: set[int] = set()
+        source_cost_usd = 0.0
 
         for r in items:
             a = assess_by_raw.get(r.id)
@@ -238,10 +265,17 @@ def source_quality_scorecard(
                 continue
             if a.evidence_verified:
                 verified_evidence += 1
-            if a.verification_status == "verified":
+            if a.verification_status == "rejected":
+                rejected_buyers += 1
+            elif a.verification_status in ("needs_review", "revisit"):
+                needs_review_buyers += 1
+            elif a.verification_status == "verified":
                 verified_buyers += 1
                 lead = lead_by_assess.get(a.id)
                 if lead:
+                    if lead.id not in seen_leads_for_cost:
+                        seen_leads_for_cost.add(lead.id)
+                        source_cost_usd += float(lead.estimated_cost_usd or 0.0)
                     if lead.priority_tier in ("high_priority", "needs_verification"):
                         high_or_verify_leads.add(lead.id)
                     if lead.latest_outcome in POSITIVE_OUTCOMES:
@@ -256,6 +290,10 @@ def source_quality_scorecard(
             if verified_buyers > 0
             else 0.0
         )
+        correct_count = len(sales_opportunities)
+        cost_per_correct = (
+            round(source_cost_usd / correct_count, 4) if correct_count > 0 else None
+        )
 
         rows.append(
             {
@@ -264,13 +302,18 @@ def source_quality_scorecard(
                 "strength_label_ar": policy["label_ar"],
                 "raw_signals": n,
                 "verified_signals": verified_buyers,
-                "valid_url_pct": round((valid_urls / n) * 100.0, 1),
-                "classification_pct": round((verified_evidence / n) * 100.0, 1),
-                "deduplication_pct": round((unique_hashes / n) * 100.0, 1),
-                "dated_pct": round((dated / n) * 100.0, 1),
+                "rejected_signals": rejected_buyers,
+                "needs_review_signals": needs_review_buyers,
+                "error_count": int(source_errors.get(src, 0)),
+                "estimated_cost_usd": round(source_cost_usd, 4),
+                "cost_per_correct_lead": cost_per_correct,
+                "valid_url_pct": round((valid_urls / n) * 100.0, 1) if n > 0 else 0.0,
+                "classification_pct": round((verified_evidence / n) * 100.0, 1) if n > 0 else 0.0,
+                "deduplication_pct": round((unique_hashes / n) * 100.0, 1) if n > 0 else 0.0,
+                "dated_pct": round((dated / n) * 100.0, 1) if n > 0 else 0.0,
                 "qualification_pct": qual_rate,
                 "qualified_leads": len(high_or_verify_leads),
-                "sales_opportunities": len(sales_opportunities),
+                "sales_opportunities": correct_count,
                 "purchased": len(purchased_leads),
             }
         )

@@ -36,7 +36,8 @@ export function PerformancePanel({ connectors, sourceQuality, queries }: Props) 
                   <th className="py-2.5 px-2">النوع</th>
                   <th className="py-2.5 px-2">اللغة/اللهجة</th>
                   <th className="py-2.5 px-2 text-center">Beta (صحيح / خاطئ)</th>
-                  <th className="py-2.5 px-2 text-center">الصفحات / المقبول</th>
+                  <th className="py-2.5 px-2 text-center">مقبول / مرفوض</th>
+                  <th className="py-2.5 px-2 text-center">التكلفة / عميل صحيح</th>
                   <th className="py-2.5 px-3">الحالة</th>
                 </tr>
               </thead>
@@ -52,7 +53,13 @@ export function PerformancePanel({ connectors, sourceQuality, queries }: Props) 
                       <span className="text-rose-300">{1 + (q.beta_wrong || 0)}</span>
                     </td>
                     <td className="py-2.5 px-2 text-center font-mono text-slate-300">
-                      {q.pages_fetched} / <strong className="text-emerald-300">{q.accepted_leads}</strong>
+                      <strong className="text-emerald-300">{q.accepted_leads ?? 0}</strong>
+                      <span className="text-slate-500"> / </span>
+                      <span className="text-rose-300">{q.rejected_signals ?? 0}</span>
+                      <span className="text-slate-500 text-[10px]"> ({q.pages_fetched ?? 0} ص)</span>
+                    </td>
+                    <td className="py-2.5 px-2 text-center font-mono text-amber-300">
+                      {q.cost_per_correct_lead != null ? `$${Number(q.cost_per_correct_lead).toFixed(4)}` : '—'}
                     </td>
                     <td className="py-2.5 px-3">
                       {q.is_paused ? (

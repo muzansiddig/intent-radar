@@ -74,11 +74,10 @@ export function SourcesQualityPanel({ connectors, sourceQuality }: Props) {
                 <tr>
                   <th className="py-3 px-4">المصدر</th>
                   <th className="py-3 px-3">قوة الإشارة</th>
-                  <th className="py-3 px-2 text-center">خام / موثّق</th>
+                  <th className="py-3 px-2 text-center">مقبول / مرفوض</th>
+                  <th className="py-3 px-2 text-center">الأخطاء</th>
+                  <th className="py-3 px-2 text-center">التكلفة / عميل صحيح</th>
                   <th className="py-3 px-2 text-center">صحة الروابط ({targets.valid_url_pct}%+)</th>
-                  <th className="py-3 px-2 text-center">صحة التصنيف ({targets.classification_pct}%+)</th>
-                  <th className="py-3 px-2 text-center">منع التكرار ({targets.deduplication_pct}%+)</th>
-                  <th className="py-3 px-2 text-center">وجود تاريخ ({targets.dated_pct}%+)</th>
                   <th className="py-3 px-2 text-center">دقة التأهيل ({targets.qualification_pct}%+)</th>
                   <th className="py-3 px-3 text-center">فرص مبيعات / شراء</th>
                 </tr>
@@ -97,19 +96,21 @@ export function SourcesQualityPanel({ connectors, sourceQuality }: Props) {
                       </span>
                     </td>
                     <td className="py-3 px-2 text-center font-mono text-slate-300">
-                      {r.raw_signals} / <strong className="text-emerald-300">{r.verified_signals}</strong>
+                      <strong className="text-emerald-300">{r.verified_signals}</strong>
+                      <span className="text-slate-500"> / </span>
+                      <span className="text-rose-300">{r.rejected_signals ?? 0}</span>
+                      <span className="text-slate-500 text-[10px]"> ({r.raw_signals} خام)</span>
+                    </td>
+                    <td className="py-3 px-2 text-center font-mono">
+                      <span className={r.error_count ? 'text-rose-300 font-bold' : 'text-slate-500'}>
+                        {r.error_count ?? 0}
+                      </span>
+                    </td>
+                    <td className="py-3 px-2 text-center font-mono text-amber-300">
+                      {r.cost_per_correct_lead != null ? `$${Number(r.cost_per_correct_lead).toFixed(4)}` : '—'}
                     </td>
                     <td className="py-3 px-2 text-center">
                       <PctBadge val={r.valid_url_pct} target={targets.valid_url_pct} />
-                    </td>
-                    <td className="py-3 px-2 text-center">
-                      <PctBadge val={r.classification_pct} target={targets.classification_pct} />
-                    </td>
-                    <td className="py-3 px-2 text-center">
-                      <PctBadge val={r.deduplication_pct} target={targets.deduplication_pct} />
-                    </td>
-                    <td className="py-3 px-2 text-center">
-                      <PctBadge val={r.dated_pct} target={targets.dated_pct} />
                     </td>
                     <td className="py-3 px-2 text-center">
                       <PctBadge val={r.qualification_pct} target={targets.qualification_pct} />
