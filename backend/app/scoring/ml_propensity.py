@@ -10,16 +10,25 @@ prediction as real SalesFeedback outcomes accumulate.
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import os
 import pickle
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import ModelRun, QualifiedLead
+from app.scoring.portable_gbdt import (
+    PortableHistGBDT,
+    PortableLogisticCalibrated,
+    fit_platt_scaler,
+    load_portable_model_dict,
+    stratified_k_folds,
+)
 
 MODELS_DIR = (
     Path("/tmp/ml_artifacts")
@@ -87,6 +96,10 @@ def load_active_predictor(db: Session) -> ActivePropensityPredictor | None:
     if not artifact.exists():
         return None
     try:
+        if artifact.suffix == ".json":
+            data = json.loads(artifact.read_text(encoding="utf-8"))
+            model = load_portable_model_dict(data)
+            return ActivePropensityPredictor(model=model, version=run.model_version)
         with artifact.open("rb") as f:
             model = pickle.load(f)
         return ActivePropensityPredictor(model=model, version=run.model_version)
@@ -213,36 +226,27 @@ def _compute_roc_auc(y_true: list[int], y_score: list[float]) -> float | None:
 
 
 def _build_classifier(n_samples: int, n_pos: int, n_neg: int):
-    """Select best available tabular classifier (XGBoost -> LightGBM -> Lightweight Logistic)."""
+    """Select best portable, zero-pickle calibrated tabular classifier:
+    - PortableHistGBDT (Newton log-loss GBDT + Platt calibration) when >=30 real samples (>=8/class)
+    - PortableLogisticCalibrated (exact L-BFGS-B L2 Logistic Regression) for smaller datasets.
+    """
     min_class = min(n_pos, n_neg)
-    if importlib.util.find_spec("xgboost") is not None and n_samples >= 20 and min_class >= 4:
-        from xgboost import XGBClassifier  # type: ignore
-
+    if n_samples >= 30 and min_class >= 8:
         return (
-            XGBClassifier(
-                n_estimators=60,
+            PortableHistGBDT(
+                n_estimators=100,
+                learning_rate=0.06,
                 max_depth=3,
-                learning_rate=0.08,
+                min_samples_leaf=max(5, min_class // 3),
+                reg_lambda=2.0,
                 subsample=0.85,
-                eval_metric="logloss",
-                random_state=42,
+                colsample_bytree=0.85,
+                early_stopping_rounds=15,
+                seed=42,
             ),
-            "xgboost",
+            "portable_hist_gbdt",
         )
-    if importlib.util.find_spec("lightgbm") is not None and n_samples >= 20 and min_class >= 4:
-        from lightgbm import LGBMClassifier  # type: ignore
-
-        return (
-            LGBMClassifier(
-                n_estimators=60,
-                max_depth=3,
-                learning_rate=0.08,
-                verbose=-1,
-                random_state=42,
-            ),
-            "lightgbm",
-        )
-    return LightweightLogisticPropensity(), "calibrated_logistic_regression"
+    return PortableLogisticCalibrated(l2=1.5), "calibrated_logistic_regression"
 
 
 def train_propensity_model(db: Session, product_id: int | None = None) -> ModelRun:
@@ -286,27 +290,32 @@ def train_propensity_model(db: Session, product_id: int | None = None) -> ModelR
 
     clf, algo_name = _build_classifier(n_samples, n_pos, n_neg)
 
-    # Leave-one-out / 5-fold out-of-fold probability estimates for honest calibration scoring
+    # Honest stratified K-fold out-of-fold probability estimates for EVERY algorithm
+    X_np = np.asarray(X_rows, dtype=float)
+    y_np = np.asarray(y_rows, dtype=int)
     k_folds = min(5, min(n_pos, n_neg))
     eval_probs = [0.5] * n_samples
-    if k_folds >= 2 and algo_name == "calibrated_logistic_regression":
-        for fold in range(k_folds):
-            val_idx = [i for i in range(n_samples) if i % k_folds == fold]
-            tr_idx = [i for i in range(n_samples) if i % k_folds != fold]
-            tr_y = [y_rows[i] for i in tr_idx]
-            if len(set(tr_y)) < 2:
-                continue
-            fold_clf = LightweightLogisticPropensity()
-            fold_clf.fit([X_rows[i] for i in tr_idx], tr_y)
-            preds = fold_clf.predict_proba([X_rows[i] for i in val_idx])
-            for idx, pr in zip(val_idx, preds):
-                eval_probs[idx] = float(pr[1])
-    else:
-        clf.fit(X_rows, y_rows)
-        eval_probs = [float(p[1]) for p in clf.predict_proba(X_rows)]
+    oof_logits = np.zeros(n_samples, dtype=float)
 
-    # Fit final production model on all labeled data
-    clf.fit(X_rows, y_rows)
+    if k_folds >= 2:
+        for tr_idx, val_idx in stratified_k_folds(y_np, n_splits=k_folds, seed=42):
+            fold_clf, _ = _build_classifier(len(tr_idx), int(np.sum(y_np[tr_idx])), int(np.sum(y_np[tr_idx] == 0)))
+            fold_clf.fit(X_np[tr_idx], y_np[tr_idx])
+            if isinstance(fold_clf, PortableHistGBDT):
+                logits_val = fold_clf.predict_raw(X_np[val_idx])
+                oof_logits[val_idx] = logits_val
+            preds = fold_clf.predict_proba(X_np[val_idx])
+            for idx, pr in zip(val_idx, preds):
+                eval_probs[int(idx)] = float(pr[1])
+    else:
+        clf.fit(X_np, y_np)
+        eval_probs = [float(p[1]) for p in clf.predict_proba(X_np)]
+
+    # Fit final production model on all labeled data (+ out-of-fold Platt calibration for GBDT)
+    clf.fit(X_np, y_np)
+    if isinstance(clf, PortableHistGBDT) and k_folds >= 2:
+        clf.platt_a, clf.platt_b = fit_platt_scaler(oof_logits, y_np)
+        eval_probs = [float(p) for p in (1.0 / (1.0 + np.exp(-np.clip(clf.platt_a * oof_logits + clf.platt_b, -35, 35))))]
 
     scored_pairs = list(zip(eval_probs, y_rows))
     p5 = compute_precision_at_k(scored_pairs, 5) or 0.0
@@ -331,16 +340,15 @@ def train_propensity_model(db: Session, product_id: int | None = None) -> ModelR
             for i in range(len(FEATURE_ORDER))
         }
 
-    # Deactivate old models & persist new artifact
+    # Deactivate old models & persist new safe JSON artifact (no unsafe pickle)
     existing_runs = db.execute(select(ModelRun)).scalars().all()
     next_num = len(existing_runs) + 1
     for r in existing_runs:
         r.is_active = False
 
     version = f"ml_{algo_name}_v{next_num}"
-    artifact_path = MODELS_DIR / f"{version}.pkl"
-    with artifact_path.open("wb") as f:
-        pickle.dump(clf, f)
+    artifact_path = MODELS_DIR / f"{version}.json"
+    artifact_path.write_text(json.dumps(clf.to_dict(), ensure_ascii=False), encoding="utf-8")
 
     model_run = ModelRun(
         model_version=version,

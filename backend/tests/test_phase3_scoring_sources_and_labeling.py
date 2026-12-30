@@ -352,3 +352,37 @@ def test_phase3_manual_labeling_tool_computes_precision_and_recall(tmp_path: Pat
     assert report["recall"] == 1.0
     assert report["f1_score"] == 1.0
     assert report["false_positive_rate"] == 0.0
+
+
+def test_phase3_portable_hist_gbdt_json_roundtrip_and_calibration():
+    import numpy as np
+    from app.scoring.portable_gbdt import (
+        PortableHistGBDT,
+        fit_platt_scaler,
+        load_portable_model_dict,
+    )
+
+    rng = np.random.default_rng(7)
+    n = 120
+    X = rng.normal(size=(n, 4))
+    logits = 2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.8 * X[:, 2]
+    y = (logits + rng.normal(scale=0.5, size=n) > 0).astype(int)
+
+    clf = PortableHistGBDT(
+        n_estimators=40,
+        learning_rate=0.08,
+        max_depth=3,
+        min_samples_leaf=8,
+        early_stopping_rounds=10,
+        seed=42,
+    ).fit(X[:90], y[:90], eval_set=(X[90:], y[90:]))
+    a, b = fit_platt_scaler(clf.predict_raw(X[90:]), y[90:])
+    clf.platt_a, clf.platt_b = a, b
+
+    probs_before = clf.predict_positive(X[90:])
+    reloaded = load_portable_model_dict(clf.to_dict())
+    probs_after = reloaded.predict_positive(X[90:])
+    assert np.allclose(probs_before, probs_after, atol=1e-6)
+    acc = float(np.mean((probs_after >= 0.5).astype(int) == y[90:]))
+    assert acc >= 0.80
+    assert sum(clf.feature_importances_) > 0.99
