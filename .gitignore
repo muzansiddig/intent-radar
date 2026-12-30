@@ -20,6 +20,8 @@ frontend/dist/
 .env.local
 .env.*.local
 backend/ml_artifacts/*.pkl
+backend/ml_artifacts/*.json
+backend/data/
 
 # Vercel & IDE
 .vercel/
